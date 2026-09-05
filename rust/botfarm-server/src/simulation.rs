@@ -2,7 +2,10 @@ use crate::catalog;
 use botfarm_protocol::*;
 use rand::Rng;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
+};
 use tokio::sync::broadcast;
 
 const MOVE_SPEED: f64 = 180.0;
@@ -86,15 +89,15 @@ impl Simulation {
         );
         let mut rng = rand::rng();
         for (key, count, radius) in [
-            ("tree", 200, 2800.0),
-            ("boulder", 60, 2800.0),
+            ("tree", 200, 2048.0),
+            ("boulder", 60, 2048.0),
             ("tomato-seeds", 3, 400.0),
             ("axe", 5, 700.0),
         ] {
             for _ in 0..count {
                 let position = Vec2::new(
-                    3000.0 + rng.random_range(-radius..radius),
-                    3000.0 + rng.random_range(-radius..radius),
+                    2048.0 + rng.random_range(-radius..radius),
+                    2048.0 + rng.random_range(-radius..radius),
                 );
                 self.spawn_item(key, 1, position, false);
             }
@@ -108,6 +111,7 @@ impl Simulation {
     }
 
     fn spawn_agent(&mut self, name: &str, position: Vec2) {
+        let position = self.nearest_open_walking_point(position);
         let entity_id = self.next_id("agent");
         let entity = EntityData {
             entity_id: entity_id.clone(),
@@ -117,7 +121,7 @@ impl Simulation {
                 Component::InventoryComponentData(InventoryComponentData::default()),
                 Component::AgentControlledComponentData(AgentControlledComponentData {
                     core_personality: "Friendly and curious".into(),
-                    observation_distance: 550.0,
+                    observation_distance: 750.0,
                     agent_id: entity_id.clone(),
                     agent_status: Some("Idle".into()),
                     last_agent_response_unix_time: None,
@@ -136,7 +140,11 @@ impl Simulation {
                 Component::FogOfWarComponentData(FogOfWarComponentData::default()),
             ],
         };
-        self.entities.insert(entity_id, entity);
+        self.entities.insert(entity_id, entity.clone());
+        self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
+            entity_data: entity,
+            simulation_time: self.simulation_time,
+        });
     }
 
     pub fn snapshot(&self) -> ClientSimulationData {
@@ -377,14 +385,20 @@ impl Simulation {
             })
             .count()
             + 1;
+        let player_name = if player_number == 1 {
+            "Player".to_owned()
+        } else {
+            format!("Player {player_number}")
+        };
+        let spawn_position = self.nearest_open_walking_point(Vec2::new(
+            2500.0 + (player_number % 8) as f32 * 50.0,
+            2500.0,
+        ));
         let entity = EntityData {
             entity_id: entity_id.clone(),
             components: vec![
-                position_component(
-                    Vec2::new(3000.0 + player_number as f32 * 35.0, 3000.0),
-                    self.simulation_time,
-                ),
-                Component::CharacterComponentData(character(&format!("Player {player_number}"))),
+                position_component(spawn_position, self.simulation_time),
+                Component::CharacterComponentData(player_character(&player_name)),
                 Component::InventoryComponentData(InventoryComponentData::default()),
                 Component::UserControlledComponentData(UserControlledComponentData {
                     user_id: user_id.into(),
@@ -405,25 +419,42 @@ impl Simulation {
     }
 
     fn move_entity(&mut self, id: &str, point: Vec2) -> Result<f64, String> {
-        let bounds = Vec2::new(6000.0, 6000.0);
+        let bounds = Vec2::new(4096.0, 4096.0);
         let target = point.clamped(bounds);
+        let start = self
+            .entities
+            .get(id)
+            .expect("id came from map")
+            .position(self.simulation_time)
+            .unwrap_or(Vec2::ZERO);
+        let path = self.find_walking_path(start, target);
+        let mut key_frames = vec![KeyFrame {
+            time: self.simulation_time,
+            value: start,
+        }];
+        let mut cursor = start;
+        let mut arrival_time = self.simulation_time;
+        for point in path {
+            arrival_time += (cursor.distance(point) as f64 / MOVE_SPEED).max(0.001);
+            key_frames.push(KeyFrame {
+                time: arrival_time,
+                value: point,
+            });
+            cursor = point;
+        }
+        if key_frames.len() == 1 {
+            arrival_time += 0.01;
+            key_frames.push(KeyFrame {
+                time: arrival_time,
+                value: start,
+            });
+        }
         let entity = self.entities.get_mut(id).expect("id came from map");
-        let start = entity.position(self.simulation_time).unwrap_or(Vec2::ZERO);
-        let duration = (start.distance(target) as f64 / MOVE_SPEED).max(0.01);
         for component in &mut entity.components {
             if let Component::PositionComponentData(position) = component {
                 position.movement_id = short_id("move");
                 position.position_animation = Vec2Animation {
-                    key_frames: vec![
-                        KeyFrame {
-                            time: self.simulation_time,
-                            value: start,
-                        },
-                        KeyFrame {
-                            time: self.simulation_time + duration,
-                            value: target,
-                        },
-                    ],
+                    key_frames: key_frames.clone(),
                 };
             }
         }
@@ -432,7 +463,271 @@ impl Simulation {
             entity_data: entity,
             simulation_time: self.simulation_time,
         });
-        Ok(self.simulation_time + duration)
+        Ok(arrival_time)
+    }
+
+    fn find_walking_path(&self, start: Vec2, target: Vec2) -> Vec<Vec2> {
+        const CELL: f32 = 32.0;
+        const GRID: i32 = 128;
+        let to_cell = |point: Vec2| {
+            (
+                (point.y / CELL).floor().clamp(0.0, (GRID - 1) as f32) as i32,
+                (point.x / CELL).floor().clamp(0.0, (GRID - 1) as f32) as i32,
+            )
+        };
+        let start_cell = to_cell(start);
+        let desired_goal = to_cell(target);
+        let mut blocked = HashSet::new();
+        for entity in self.entities.values() {
+            let Some(item) = component_item(entity) else {
+                continue;
+            };
+            let Some(config) = catalog::item_config(&self.configs, &item.item_config_key) else {
+                continue;
+            };
+            let Some(collision) = config.collision_config.as_ref() else {
+                continue;
+            };
+            if !collision.flags.iter().any(|flag| flag == "Walking") {
+                continue;
+            }
+            let Some(position) = entity.position(self.simulation_time) else {
+                continue;
+            };
+            let center = to_cell(Vec2::new(
+                position.x - collision.collision_offset.x,
+                position.y - collision.collision_offset.y,
+            ));
+            let first_row = center.0 - collision.height as i32 / 2;
+            let first_col = center.1 - collision.width as i32 / 2;
+            for row in first_row..first_row + collision.height as i32 {
+                for col in first_col..first_col + collision.width as i32 {
+                    if (0..GRID).contains(&row) && (0..GRID).contains(&col) {
+                        blocked.insert((row, col));
+                    }
+                }
+            }
+        }
+        blocked.remove(&start_cell);
+        let goal = if !blocked.contains(&desired_goal) {
+            desired_goal
+        } else {
+            (1..GRID)
+                .find_map(|radius| {
+                    (-radius..=radius).find_map(|row_delta| {
+                        [-radius, radius].into_iter().find_map(|col_delta| {
+                            let candidate =
+                                (desired_goal.0 + row_delta, desired_goal.1 + col_delta);
+                            ((0..GRID).contains(&candidate.0)
+                                && (0..GRID).contains(&candidate.1)
+                                && !blocked.contains(&candidate))
+                            .then_some(candidate)
+                        })
+                    })
+                })
+                .unwrap_or(start_cell)
+        };
+        if goal == start_cell {
+            return Vec::new();
+        }
+        let heuristic = |cell: (i32, i32)| (cell.0 - goal.0).abs() + (cell.1 - goal.1).abs();
+        let mut open = BinaryHeap::new();
+        let mut cost = HashMap::new();
+        let mut came_from = HashMap::new();
+        cost.insert(start_cell, 0_i32);
+        open.push(Reverse((heuristic(start_cell), start_cell.0, start_cell.1)));
+        while let Some(Reverse((_, row, col))) = open.pop() {
+            let current = (row, col);
+            if current == goal {
+                break;
+            }
+            let current_cost = cost[&current];
+            for next in [
+                (row - 1, col),
+                (row + 1, col),
+                (row, col - 1),
+                (row, col + 1),
+            ] {
+                if !(0..GRID).contains(&next.0)
+                    || !(0..GRID).contains(&next.1)
+                    || blocked.contains(&next)
+                {
+                    continue;
+                }
+                let next_cost = current_cost + 1;
+                if cost.get(&next).is_none_or(|known| next_cost < *known) {
+                    cost.insert(next, next_cost);
+                    came_from.insert(next, current);
+                    open.push(Reverse((next_cost + heuristic(next), next.0, next.1)));
+                }
+            }
+        }
+        if !came_from.contains_key(&goal) {
+            return vec![target];
+        }
+        let mut cells = vec![goal];
+        let mut cursor = goal;
+        while cursor != start_cell {
+            cursor = came_from[&cursor];
+            cells.push(cursor);
+        }
+        cells.reverse();
+        let mut turns = Vec::new();
+        let mut previous_direction = None;
+        for pair in cells.windows(2) {
+            let direction = (pair[1].0 - pair[0].0, pair[1].1 - pair[0].1);
+            if previous_direction.is_some_and(|previous| previous != direction) {
+                let cell = pair[0];
+                turns.push(Vec2::new(
+                    (cell.1 as f32 + 0.5) * CELL,
+                    (cell.0 as f32 + 0.5) * CELL,
+                ));
+            }
+            previous_direction = Some(direction);
+        }
+        let final_point = if goal == desired_goal {
+            target
+        } else {
+            Vec2::new((goal.1 as f32 + 0.5) * CELL, (goal.0 as f32 + 0.5) * CELL)
+        };
+        turns.push(final_point);
+        turns
+    }
+
+    fn nearest_open_walking_point(&self, desired: Vec2) -> Vec2 {
+        const CELL: f32 = 32.0;
+        const GRID: i32 = 128;
+        let desired_cell = (
+            (desired.y / CELL).floor().clamp(0.0, (GRID - 1) as f32) as i32,
+            (desired.x / CELL).floor().clamp(0.0, (GRID - 1) as f32) as i32,
+        );
+        let blocked = |candidate: (i32, i32)| {
+            self.entities.values().any(|entity| {
+                let Some(item) = component_item(entity) else {
+                    return false;
+                };
+                let Some(config) = catalog::item_config(&self.configs, &item.item_config_key)
+                else {
+                    return false;
+                };
+                let Some(collision) = config.collision_config.as_ref() else {
+                    return false;
+                };
+                if !collision.flags.iter().any(|flag| flag == "Walking") {
+                    return false;
+                }
+                let Some(position) = entity.position(self.simulation_time) else {
+                    return false;
+                };
+                let center_row =
+                    ((position.y - collision.collision_offset.y) / CELL).floor() as i32;
+                let center_col =
+                    ((position.x - collision.collision_offset.x) / CELL).floor() as i32;
+                let first_row = center_row - collision.height as i32 / 2;
+                let first_col = center_col - collision.width as i32 / 2;
+                candidate.0 >= first_row
+                    && candidate.0 < first_row + collision.height as i32
+                    && candidate.1 >= first_col
+                    && candidate.1 < first_col + collision.width as i32
+            })
+        };
+        let open = (0..GRID)
+            .find_map(|radius| {
+                (-radius..=radius).find_map(|row_delta| {
+                    (-radius..=radius).find_map(|col_delta| {
+                        if radius > 0 && row_delta.abs() != radius && col_delta.abs() != radius {
+                            return None;
+                        }
+                        let candidate = (desired_cell.0 + row_delta, desired_cell.1 + col_delta);
+                        ((0..GRID).contains(&candidate.0)
+                            && (0..GRID).contains(&candidate.1)
+                            && !blocked(candidate))
+                        .then_some(candidate)
+                    })
+                })
+            })
+            .unwrap_or(desired_cell);
+        Vec2::new((open.1 as f32 + 0.5) * CELL, (open.0 as f32 + 0.5) * CELL)
+    }
+
+    fn nearest_open_item_point(&self, key: &str, desired: Vec2) -> Vec2 {
+        const CELL: f32 = 32.0;
+        const GRID: i32 = 128;
+        let Some(config) = catalog::item_config(&self.configs, key) else {
+            return desired;
+        };
+        let Some(collision) = config.collision_config.as_ref() else {
+            return desired;
+        };
+        if !collision.flags.iter().any(|flag| flag == "Placement") {
+            return desired;
+        }
+        let desired_center = Vec2::new(
+            desired.x - collision.collision_offset.x,
+            desired.y - collision.collision_offset.y,
+        );
+        let desired_cell = (
+            (desired_center.y / CELL)
+                .floor()
+                .clamp(0.0, (GRID - 1) as f32) as i32,
+            (desired_center.x / CELL)
+                .floor()
+                .clamp(0.0, (GRID - 1) as f32) as i32,
+        );
+        let occupied = |row: i32, col: i32| {
+            self.entities.values().any(|entity| {
+                let Some(item) = component_item(entity) else {
+                    return false;
+                };
+                let Some(config) = catalog::item_config(&self.configs, &item.item_config_key)
+                else {
+                    return false;
+                };
+                let Some(other) = config.collision_config.as_ref() else {
+                    return false;
+                };
+                if !other.flags.iter().any(|flag| flag == "Placement") {
+                    return false;
+                }
+                let Some(position) = entity.position(self.simulation_time) else {
+                    return false;
+                };
+                let center_row = ((position.y - other.collision_offset.y) / CELL).floor() as i32;
+                let center_col = ((position.x - other.collision_offset.x) / CELL).floor() as i32;
+                let first_row = center_row - other.height as i32 / 2;
+                let first_col = center_col - other.width as i32 / 2;
+                row >= first_row
+                    && row < first_row + other.height as i32
+                    && col >= first_col
+                    && col < first_col + other.width as i32
+            })
+        };
+        let fits = |center: (i32, i32)| {
+            let first_row = center.0 - collision.height as i32 / 2;
+            let first_col = center.1 - collision.width as i32 / 2;
+            (first_row..first_row + collision.height as i32).all(|row| {
+                (first_col..first_col + collision.width as i32).all(|col| {
+                    (0..GRID).contains(&row) && (0..GRID).contains(&col) && !occupied(row, col)
+                })
+            })
+        };
+        let open = (0..GRID)
+            .find_map(|radius| {
+                (-radius..=radius).find_map(|row_delta| {
+                    (-radius..=radius).find_map(|col_delta| {
+                        if radius > 0 && row_delta.abs() != radius && col_delta.abs() != radius {
+                            return None;
+                        }
+                        let candidate = (desired_cell.0 + row_delta, desired_cell.1 + col_delta);
+                        fits(candidate).then_some(candidate)
+                    })
+                })
+            })
+            .unwrap_or(desired_cell);
+        Vec2::new(
+            (open.1 as f32 + 0.5) * CELL + collision.collision_offset.x,
+            (open.0 as f32 + 0.5) * CELL + collision.collision_offset.y,
+        )
     }
 
     fn speak(&mut self, user_id: &str, text: &str) -> Result<(), String> {
@@ -452,6 +747,66 @@ impl Simulation {
                 .parse::<u32>()
                 .map_err(|_| "invalid amount")?;
             return self.give_item(user_id, key, amount);
+        }
+        if let Some(rest) = text.strip_prefix("/take-item ") {
+            let mut parts = rest.split_whitespace();
+            let key = parts.next().ok_or("item key is required")?;
+            let amount = parts
+                .next()
+                .unwrap_or("1")
+                .parse::<u32>()
+                .map_err(|_| "invalid amount")?;
+            return self.take_item(user_id, key, amount);
+        }
+        if let Some(rest) = text.strip_prefix("/spawn-item ") {
+            let mut parts = rest.split_whitespace();
+            let key = parts.next().ok_or("item key is required")?;
+            let amount = parts
+                .next()
+                .unwrap_or("1")
+                .parse::<u32>()
+                .map_err(|_| "invalid amount")?;
+            let id = self.player_id(user_id).ok_or("no controlled character")?;
+            let position = self
+                .entities
+                .get(&id)
+                .and_then(|entity| entity.position(self.simulation_time))
+                .unwrap_or(Vec2::ZERO);
+            if catalog::item_config(&self.configs, key).is_none() {
+                return Err("unknown item".into());
+            }
+            self.spawn_item(key, amount, Vec2::new(position.x + 50.0, position.y), true);
+            return Ok(());
+        }
+        if let Some(rest) = text.strip_prefix("/give-item-near ") {
+            let mut parts = rest.split_whitespace();
+            let key = parts.next().ok_or("item key is required")?;
+            let amount = parts
+                .next()
+                .unwrap_or("1")
+                .parse::<u32>()
+                .map_err(|_| "invalid amount")?;
+            return self.give_item_to_nearest(user_id, key, amount);
+        }
+        if let Some(rest) = text.strip_prefix("/spawn-agent") {
+            let mut parts = rest.split_whitespace();
+            let _agent_type = parts.next().unwrap_or("json");
+            let name = parts.collect::<Vec<_>>().join(" ");
+            let player = self.player_id(user_id).ok_or("no controlled character")?;
+            let position = self
+                .entities
+                .get(&player)
+                .and_then(|entity| entity.position(self.simulation_time))
+                .unwrap_or(Vec2::new(2048.0, 2048.0));
+            self.spawn_agent(
+                if name.is_empty() { "Agent" } else { &name },
+                Vec2::new(position.x + 80.0, position.y + 30.0),
+            );
+            return Ok(());
+        }
+        if let Some(rest) = text.strip_prefix("/reroll") {
+            let mut parts = rest.split_whitespace();
+            return self.reroll(user_id, parts.next(), parts.next(), parts.next());
         }
         let id = self.player_id(user_id).ok_or("no controlled character")?;
         self.speak_entity(&id, text)
@@ -528,6 +883,135 @@ impl Simulation {
         Ok(())
     }
 
+    fn take_item(&mut self, user_id: &str, key: &str, amount: u32) -> Result<(), String> {
+        let id = self.player_id(user_id).ok_or("no controlled character")?;
+        let entity = self.entities.get_mut(&id).unwrap();
+        let inventory = inventory_mut(entity).ok_or("character has no inventory")?;
+        let available: u32 = inventory
+            .item_stacks
+            .iter()
+            .filter(|stack| stack.item_config_key == key)
+            .map(|stack| stack.amount)
+            .sum();
+        if available < amount {
+            return Err("not enough items in inventory".into());
+        }
+        take_amount(inventory, key, amount);
+        let entity = entity.clone();
+        self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
+            entity_data: entity,
+            simulation_time: self.simulation_time,
+        });
+        Ok(())
+    }
+
+    fn give_item_to_nearest(
+        &mut self,
+        user_id: &str,
+        key: &str,
+        amount: u32,
+    ) -> Result<(), String> {
+        let source_id = self.player_id(user_id).ok_or("no controlled character")?;
+        let source = self
+            .entities
+            .get(&source_id)
+            .and_then(|entity| entity.position(self.simulation_time))
+            .ok_or("character has no position")?;
+        let target_id = self
+            .entities
+            .values()
+            .filter(|entity| {
+                entity.entity_id != source_id && component_character_data(entity).is_some()
+            })
+            .filter_map(|entity| {
+                Some((
+                    entity.entity_id.clone(),
+                    entity.position(self.simulation_time)?.distance(source),
+                ))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|value| value.0)
+            .ok_or("no nearby character")?;
+        let config = catalog::item_config(&self.configs, key).ok_or("unknown item")?;
+        let max = config
+            .storable_config
+            .as_ref()
+            .ok_or("item cannot be stored")?
+            .max_stack_size
+            .unwrap_or(u32::MAX);
+        let entity = self.entities.get_mut(&target_id).unwrap();
+        let inventory = inventory_mut(entity).ok_or("character has no inventory")?;
+        add_stack(inventory, key, amount, max);
+        let entity = entity.clone();
+        self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
+            entity_data: entity,
+            simulation_time: self.simulation_time,
+        });
+        Ok(())
+    }
+
+    fn reroll(
+        &mut self,
+        user_id: &str,
+        body_type: Option<&str>,
+        skin_color: Option<&str>,
+        hair_color: Option<&str>,
+    ) -> Result<(), String> {
+        let body_type = body_type.unwrap_or("female");
+        if !["male", "female"].contains(&body_type) {
+            return Err("gender must be male or female".into());
+        }
+        let skin_color = skin_color.unwrap_or("bronze");
+        if !["light", "amber", "olive", "bronze", "brown", "black"].contains(&skin_color) {
+            return Err("invalid skin color".into());
+        }
+        let hair_color = hair_color.unwrap_or(if body_type == "female" {
+            "rose"
+        } else {
+            "black"
+        });
+        if !["blonde", "ash", "sandy", "black", "gray", "white", "rose"].contains(&hair_color) {
+            return Err("invalid hair color".into());
+        }
+        let id = self.player_id(user_id).ok_or("no controlled character")?;
+        let entity = self.entities.get_mut(&id).unwrap();
+        let character = component_character_data_mut(entity).ok_or("entity is not a character")?;
+        character.body_selections = CharacterBodySelections {
+            skin_color: skin_color.into(),
+            body_type: body_type.into(),
+            head: Some(
+                if body_type == "female" {
+                    "heads_human_female"
+                } else {
+                    "heads_human_male"
+                }
+                .into(),
+            ),
+            body: Some("body".into()),
+            nose: Some("head_nose_straight".into()),
+            wrinkles: None,
+            hair: Some(CompositeAnimationSelection {
+                key: if body_type == "female" {
+                    "hair_swoop"
+                } else {
+                    "hair_spiked"
+                }
+                .into(),
+                variant: hair_color.into(),
+            }),
+            eyes: Some(CompositeAnimationSelection {
+                key: "eyes".into(),
+                variant: "brown".into(),
+            }),
+        };
+        let entity = entity.clone();
+        self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
+            entity_data: entity,
+            simulation_time: self.simulation_time,
+        });
+        Ok(())
+    }
+
     fn set_equipped(
         &mut self,
         user_id: &str,
@@ -576,11 +1060,32 @@ impl Simulation {
             }
         }
         inventory.item_stacks[index].is_equipped = equipped;
+        apply_action_state(
+            entity,
+            self.simulation_time,
+            if equipped {
+                ActionType::EquipItem
+            } else {
+                ActionType::UnequipItem
+            },
+            None,
+            0.35,
+        );
         let entity = entity.clone();
         self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
             entity_data: entity,
             simulation_time: self.simulation_time,
         });
+        self.add_activity(
+            Some(id.into()),
+            None,
+            Some(if equipped {
+                ActionType::EquipItem
+            } else {
+                ActionType::UnequipItem
+            }),
+            Some(key.into()),
+        );
         Ok(())
     }
 
@@ -602,41 +1107,51 @@ impl Simulation {
             .get(id)
             .and_then(|e| e.position(self.simulation_time))
             .unwrap_or(Vec2::ZERO);
-        let inventory = inventory_mut(
-            self.entities
-                .get_mut(id)
-                .ok_or("character does not exist")?,
-        )
-        .ok_or("character has no inventory")?;
-        for cost in &craft.crafting_cost.entries {
-            let total: u32 = inventory
-                .item_stacks
-                .iter()
-                .filter(|v| v.item_config_key == cost.item_config_key)
-                .map(|v| v.amount)
-                .sum();
-            if total < cost.amount {
-                return Err("cannot afford recipe".into());
+        {
+            let inventory = inventory_mut(
+                self.entities
+                    .get_mut(id)
+                    .ok_or("character does not exist")?,
+            )
+            .ok_or("character has no inventory")?;
+            for cost in &craft.crafting_cost.entries {
+                let total: u32 = inventory
+                    .item_stacks
+                    .iter()
+                    .filter(|v| v.item_config_key == cost.item_config_key)
+                    .map(|v| v.amount)
+                    .sum();
+                if total < cost.amount {
+                    return Err("cannot afford recipe".into());
+                }
+            }
+            for cost in &craft.crafting_cost.entries {
+                take_amount(inventory, &cost.item_config_key, cost.amount);
+            }
+            if let Some(storable) = &config.storable_config {
+                add_stack(
+                    inventory,
+                    key,
+                    craft.crafting_amount,
+                    storable.max_stack_size.unwrap_or(u32::MAX),
+                );
             }
         }
-        for cost in &craft.crafting_cost.entries {
-            take_amount(inventory, &cost.item_config_key, cost.amount);
-        }
-        if let Some(storable) = &config.storable_config {
-            add_stack(
-                inventory,
-                key,
-                craft.crafting_amount,
-                storable.max_stack_size.unwrap_or(u32::MAX),
-            );
-            let entity = self.entities.get(id).unwrap().clone();
-            self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
-                entity_data: entity,
-                simulation_time: self.simulation_time,
-            });
-        } else {
+        apply_action_state(
+            self.entities.get_mut(id).expect("character exists"),
+            self.simulation_time,
+            ActionType::Craft,
+            None,
+            0.45,
+        );
+        if config.storable_config.is_none() {
             self.spawn_item(key, craft.crafting_amount, position, true);
         }
+        let entity = self.entities.get(id).unwrap().clone();
+        self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
+            entity_data: entity,
+            simulation_time: self.simulation_time,
+        });
         self.add_activity(
             Some(id.into()),
             Some(format!("Crafted {}", config.name)),
@@ -687,6 +1202,13 @@ impl Simulation {
         if inventory.item_stacks[index].amount == 0 {
             inventory.item_stacks.remove(index);
         }
+        apply_action_state(
+            self.entities.get_mut(id).expect("character exists"),
+            self.simulation_time,
+            ActionType::DropItem,
+            None,
+            0.45,
+        );
         let entity = self.entities.get(id).unwrap().clone();
         self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
             entity_data: entity,
@@ -697,6 +1219,12 @@ impl Simulation {
             amount,
             Vec2::new(position.x + 25.0, position.y + 10.0),
             true,
+        );
+        self.add_activity(
+            Some(id.into()),
+            None,
+            Some(ActionType::DropItem),
+            Some(key.into()),
         );
         Ok(())
     }
@@ -717,7 +1245,25 @@ impl Simulation {
             .map(|s| s.item_config_key.clone())
             .ok_or("no tool equipped")?;
         if key == "hoe" {
+            apply_action_state(
+                self.entities.get_mut(id).expect("character exists"),
+                self.simulation_time,
+                ActionType::UseEquippedTool,
+                None,
+                0.8,
+            );
             self.spawn_item("farm-plot", 1, position, true);
+            let entity = self.entities.get(id).expect("character exists").clone();
+            self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
+                entity_data: entity,
+                simulation_time: self.simulation_time,
+            });
+            self.add_activity(
+                Some(id.into()),
+                None,
+                Some(ActionType::UseEquippedTool),
+                Some("hoe".into()),
+            );
             return Ok(());
         }
         Err("equipped item has no standalone action".into())
@@ -756,7 +1302,15 @@ impl Simulation {
             .ok_or("unknown target item")?
             .clone();
         if let Some(storable) = target_config.storable_config {
-            let inventory = inventory_mut(self.entities.get_mut(player_id).unwrap()).unwrap();
+            let player = self.entities.get_mut(player_id).unwrap();
+            apply_action_state(
+                player,
+                self.simulation_time,
+                ActionType::PickUpItem,
+                Some(target_id.into()),
+                0.45,
+            );
+            let inventory = inventory_mut(player).unwrap();
             add_stack(
                 inventory,
                 &target_key.0,
@@ -791,6 +1345,13 @@ impl Simulation {
                     required.map(String::as_str).unwrap_or("tool")
                 ));
             }
+            apply_action_state(
+                self.entities.get_mut(player_id).unwrap(),
+                self.simulation_time,
+                ActionType::UseToolToDamageEntity,
+                Some(target_id.into()),
+                1.0,
+            );
             let drops = target_config
                 .spawn_item_on_kill_config
                 .as_ref()
@@ -821,6 +1382,13 @@ impl Simulation {
             if inventory.item_stacks[equipped].amount == 0 {
                 inventory.item_stacks.remove(equipped);
             }
+            apply_action_state(
+                self.entities.get_mut(player_id).unwrap(),
+                self.simulation_time,
+                ActionType::PlaceGrowableInGrower,
+                Some(target_id.into()),
+                0.6,
+            );
             let target = self.entities.get_mut(target_id).unwrap();
             let grower = target
                 .components
@@ -842,6 +1410,17 @@ impl Simulation {
                 entity_data: target,
                 simulation_time: self.simulation_time,
             });
+            let player = self.entities.get(player_id).unwrap().clone();
+            self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
+                entity_data: player,
+                simulation_time: self.simulation_time,
+            });
+            self.add_activity(
+                Some(player_id.into()),
+                None,
+                Some(ActionType::PlaceGrowableInGrower),
+                Some(target_key.0),
+            );
             return Ok(());
         }
         Err("no interaction is available".into())
@@ -872,6 +1451,7 @@ impl Simulation {
     }
 
     fn spawn_item(&mut self, key: &str, amount: u32, position: Vec2, notify: bool) -> EntityId {
+        let position = self.nearest_open_item_point(key, position);
         let id = self.next_id("item");
         let config = catalog::item_config(&self.configs, key).cloned();
         let mut components = vec![
@@ -1168,7 +1748,7 @@ impl Simulation {
                 },
                 "gameConstants": { "distanceUnit": "centimeters", "peopleSize": 40.0 },
                 "gameSimulationInfo": {
-                    "worldBounds": { "x": 6000.0, "y": 6000.0 },
+                    "worldBounds": { "x": 4096.0, "y": 4096.0 },
                     "craftingRecipeInfoWrappers": recipes
                 },
                 "agentTypeScriptInterfaceString": "",
@@ -1500,6 +2080,26 @@ fn component_item(entity: &EntityData) -> Option<&ItemComponentData> {
         })
 }
 
+fn component_character_data(entity: &EntityData) -> Option<&CharacterComponentData> {
+    entity
+        .components
+        .iter()
+        .find_map(|component| match component {
+            Component::CharacterComponentData(value) => Some(value),
+            _ => None,
+        })
+}
+
+fn component_character_data_mut(entity: &mut EntityData) -> Option<&mut CharacterComponentData> {
+    entity
+        .components
+        .iter_mut()
+        .find_map(|component| match component {
+            Component::CharacterComponentData(value) => Some(value),
+            _ => None,
+        })
+}
+
 fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value
         .get(key)
@@ -1523,7 +2123,59 @@ fn character(name: &str) -> CharacterComponentData {
         pending_use_equipped_tool_item_request: None,
         body_selections: CharacterBodySelections::default(),
         performed_action: None,
-        observation_radius: 550.0,
+        observation_radius: 750.0,
+    }
+}
+
+fn player_character(name: &str) -> CharacterComponentData {
+    let mut value = character(name);
+    value.body_selections = CharacterBodySelections {
+        skin_color: "bronze".into(),
+        body_type: "female".into(),
+        head: Some("heads_human_female".into()),
+        body: Some("body".into()),
+        nose: Some("head_nose_straight".into()),
+        wrinkles: None,
+        hair: Some(CompositeAnimationSelection {
+            key: "hair_swoop".into(),
+            variant: "rose".into(),
+        }),
+        eyes: Some(CompositeAnimationSelection {
+            key: "eyes".into(),
+            variant: "brown".into(),
+        }),
+    };
+    value
+}
+
+fn apply_action_state(
+    entity: &mut EntityData,
+    simulation_time: f64,
+    action_type: ActionType,
+    target_entity_id: Option<EntityId>,
+    duration: f64,
+) {
+    let performed_at_location = entity.position(simulation_time).unwrap_or(Vec2::ZERO);
+    if let Some(character) = entity
+        .components
+        .iter_mut()
+        .find_map(|component| match component {
+            Component::CharacterComponentData(character) => Some(character),
+            _ => None,
+        })
+    {
+        let action_index = character
+            .performed_action
+            .as_ref()
+            .map_or(1, |action| action.action_index.saturating_add(1));
+        character.performed_action = Some(PerformedAction {
+            performed_at_location,
+            started_at_simulation_time: simulation_time,
+            action_index,
+            action_type,
+            target_entity_id,
+            duration,
+        });
     }
 }
 
@@ -1653,6 +2305,17 @@ mod tests {
                 .sum::<u32>(),
             1
         );
+    }
+
+    #[test]
+    fn walking_path_routes_around_blocking_scenery() {
+        let mut sim = simulation();
+        sim.entities.retain(|id, _| id == "activity-stream");
+        sim.spawn_item("tree", 1, Vec2::new(100.0, 100.0), false);
+        let path = sim.find_walking_path(Vec2::new(48.0, 112.0), Vec2::new(176.0, 112.0));
+        assert!(path.len() > 1, "path should contain a turn around the tree");
+        assert!(path.iter().any(|point| (point.y - 112.0).abs() > 32.0));
+        assert_eq!(path.last(), Some(&Vec2::new(176.0, 112.0)));
     }
 
     #[test]

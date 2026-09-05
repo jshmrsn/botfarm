@@ -22,23 +22,50 @@ fn item(
     damage: Option<(i32, &str)>,
     collision: Option<(u32, u32)>,
 ) -> Config {
+    let equipped_composite_animation = match key {
+        "axe" => Some(CompositeAnimationSelection {
+            key: "weapon_blunt_waraxe".into(),
+            variant: "waraxe".into(),
+        }),
+        "hoe" => Some(CompositeAnimationSelection {
+            key: "tool_thrust".into(),
+            variant: "hoe".into(),
+        }),
+        "pickaxe" => Some(CompositeAnimationSelection {
+            key: "pickaxe".into(),
+            variant: "pickaxe".into(),
+        }),
+        _ => None,
+    };
     Config::ItemConfig(ItemConfig {
         key: key.into(),
         name: name.into(),
         description: description.into(),
         sprite_config_key: format!("{key}_sprite"),
         icon_url: icon_url.into(),
-        use_custom_animation_base_name: None,
+        use_custom_animation_base_name: match key {
+            "axe" | "pickaxe" => Some("slash".into()),
+            "hoe" => Some("thrust".into()),
+            _ => None,
+        },
         collision_config: collision.map(|(width, height)| CollisionConfig {
             width,
             height,
-            collision_offset: Vec2::ZERO,
-            flags: vec!["Placement".into(), "Walking".into()],
-            overlap_height: 0.0,
+            collision_offset: if key == "tree" {
+                Vec2::new(0.0, -20.0)
+            } else {
+                Vec2::ZERO
+            },
+            flags: if key == "farm-plot" {
+                vec!["Placement".into()]
+            } else {
+                vec!["Placement".into(), "Walking".into()]
+            },
+            overlap_height: if key == "tree" { 30.0 } else { 0.0 },
         }),
         equippable_config: equip.then(|| EquippableConfig {
             equipment_slot: "Tool".into(),
-            equipped_composite_animation: None,
+            equipped_composite_animation,
         }),
         storable_config: storable.map(|max| StorableConfig {
             can_be_dropped: true,
@@ -88,7 +115,7 @@ fn item(
 pub fn configs() -> Vec<Config> {
     let mut result = vec![Config::GameSimulationConfig(GameSimulationConfig {
         key: "game-simulation-config".into(),
-        world_bounds: Vec2::new(6000.0, 6000.0),
+        world_bounds: Vec2::new(4096.0, 4096.0),
         cell_width: 32.0,
         cell_height: 32.0,
     })];

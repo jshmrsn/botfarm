@@ -42,6 +42,9 @@ consumers have migrated.
 | `BOTFARM_ADMIN_SECRET` | unset | Enables admin-secret validation |
 | `BOTFARM_AGENT_SERVER_ENDPOINT` | `http://127.0.0.1:5002` | Simulation server's `/api/sync` agent service |
 | `BOTFARM_SERVER_URL` | `http://127.0.0.1:5001` | Client HTTP/WebSocket origin |
+| `BOTFARM_AUTO_SIMULATION` | unset | Connect the desktop client directly to a simulation id (useful for local QA) |
+| `BOTFARM_USER_ID` | `local-player` | Stable local player identity used by the desktop client |
+| `BOTFARM_USER_SECRET` | `local-player-secret` | Local player secret; override when testing multiple identities |
 | `BOTFARM_AGENT_BIND` | `127.0.0.1:5002` | Rust agent listen address |
 | `BOTFARM_OPENAI_API_KEY` | unset | OpenAI API key (load from ignored `.env.local`) |
 | `BOTFARM_OPENAI_MODEL` | `gpt-5.6-luna` | Responses API model used for decisions |

@@ -1,8 +1,14 @@
 mod network;
 
-use bevy::{asset::AssetPlugin, prelude::*, window::PrimaryWindow};
+use bevy::{
+    asset::AssetPlugin,
+    prelude::*,
+    sprite::{Anchor, SpriteImageMode},
+    window::PrimaryWindow,
+};
 use bevy_egui::{
-    EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui, input::egui_wants_any_pointer_input,
+    EguiContexts, EguiPlugin, EguiPrimaryContextPass, EguiTextureHandle, egui,
+    input::egui_wants_any_pointer_input,
 };
 use botfarm_protocol::{self as protocol, *};
 use network::{NetworkClient, NetworkEvent};
@@ -14,12 +20,13 @@ fn main() {
     let server_url =
         std::env::var("BOTFARM_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:5001".into());
     App::new()
-        .insert_resource(ClearColor(Color::srgb(0.16, 0.28, 0.16)))
+        .insert_resource(ClearColor(Color::srgb(0.72, 0.82, 0.28)))
         .insert_resource(AppModel::new(NetworkClient::new(server_url)))
         .add_plugins(
             DefaultPlugins
                 .set(AssetPlugin {
-                    file_path: "client/public/assets".into(),
+                    file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/../../client/public/assets")
+                        .into(),
                     ..default()
                 })
                 .set(WindowPlugin {
@@ -41,6 +48,9 @@ fn main() {
                 receive_network,
                 sync_world.after(receive_network),
                 animate_world.after(sync_world),
+                animate_character_layers.after(animate_world),
+                update_world_decorations.after(animate_world),
+                update_fog.after(animate_world),
                 game_input.run_if(not(egui_wants_any_pointer_input)),
                 camera_controls,
             ),
@@ -64,8 +74,11 @@ struct AppModel {
     show_activity: bool,
     show_inventory: bool,
     show_crafting: bool,
+    show_help: bool,
+    show_menu: bool,
     chat: String,
     last_error: Option<String>,
+    last_centered_simulation: Option<String>,
 }
 
 #[derive(Clone)]
@@ -79,10 +92,20 @@ impl AppModel {
     fn new(network: NetworkClient) -> Self {
         let identity = Identity {
             client_id: id("client"),
-            user_id: id("user"),
-            user_secret: id("secret"),
+            user_id: std::env::var("BOTFARM_USER_ID").unwrap_or_else(|_| "local-player".into()),
+            user_secret: std::env::var("BOTFARM_USER_SECRET")
+                .unwrap_or_else(|_| "local-player-secret".into()),
         };
-        network.refresh(identity.user_secret.clone());
+        if let Ok(simulation_id) = std::env::var("BOTFARM_AUTO_SIMULATION") {
+            network.connect(
+                simulation_id,
+                identity.client_id.clone(),
+                identity.user_id.clone(),
+                identity.user_secret.clone(),
+            );
+        } else {
+            network.refresh(identity.user_secret.clone());
+        }
         Self {
             network,
             identity,
@@ -95,10 +118,13 @@ impl AppModel {
             deleted_entities: Vec::new(),
             selected_entity: None,
             show_activity: true,
-            show_inventory: true,
+            show_inventory: false,
             show_crafting: false,
+            show_help: false,
+            show_menu: false,
             chat: String::new(),
             last_error: None,
+            last_centered_simulation: None,
         }
     }
 
@@ -123,6 +149,57 @@ impl AppModel {
                 _ => None,
             })
     }
+
+    fn sprite_config(&self, key: &str) -> Option<&SpriteConfig> {
+        self.snapshot
+            .as_ref()?
+            .configs
+            .iter()
+            .find_map(|config| match config {
+                Config::SpriteConfig(sprite) if sprite.key == key => Some(sprite),
+                _ => None,
+            })
+    }
+
+    fn perspective_entity(&self) -> Option<&EntityData> {
+        let state = self.client_state();
+        if state.is_some_and(|state| {
+            state.should_spectate_by_default && state.perspective_entity_id_override.is_none()
+        }) {
+            return None;
+        }
+        state
+            .and_then(|state| state.perspective_entity_id_override.as_ref())
+            .and_then(|id| self.entities.get(id))
+            .or_else(|| self.controlled_entity())
+    }
+
+    fn client_state(&self) -> Option<&GameClientStateComponentData> {
+        self.entities
+            .get(&format!("game-client-state:{}", self.identity.client_id))
+            .and_then(|entity| {
+                entity
+                    .components
+                    .iter()
+                    .find_map(|component| match component {
+                        protocol::Component::GameClientStateComponentData(value) => Some(value),
+                        _ => None,
+                    })
+            })
+    }
+
+    fn total_agent_cost(&self) -> f64 {
+        self.entities
+            .values()
+            .flat_map(|entity| &entity.components)
+            .filter_map(|component| match component {
+                protocol::Component::AgentControlledComponentData(value) => {
+                    Some(value.cost_dollars)
+                }
+                _ => None,
+            })
+            .sum()
+    }
 }
 
 #[derive(Component)]
@@ -133,12 +210,97 @@ struct NetworkEntity {
 #[derive(Component)]
 struct WorldCamera;
 
-fn setup(mut commands: Commands) {
+#[derive(Resource)]
+struct VisualAssets {
+    atlas: Handle<TextureAtlasLayout>,
+    grass: Handle<Image>,
+    fog: Handle<Image>,
+    ring: Handle<Image>,
+    shadow: Handle<Image>,
+}
+
+#[derive(Component)]
+struct CharacterLayer {
+    owner: EntityId,
+}
+
+#[derive(Component)]
+struct SelectionRing {
+    owner: EntityId,
+}
+
+#[derive(Component)]
+struct ItemLabel {
+    owner: EntityId,
+}
+
+#[derive(Component)]
+struct FogCenter;
+
+#[derive(Component, Clone, Copy)]
+enum FogSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+fn setup(
+    mut commands: Commands,
+    assets: Res<AssetServer>,
+    mut atlas_layouts: ResMut<Assets<TextureAtlasLayout>>,
+) {
+    let atlas = atlas_layouts.add(TextureAtlasLayout::from_grid(
+        UVec2::splat(64),
+        13,
+        21,
+        None,
+        None,
+    ));
+    let visuals = VisualAssets {
+        atlas,
+        grass: assets.load("environment/grass1.png"),
+        fog: assets.load("misc/fog-of-war.png"),
+        ring: assets.load("misc/ring.png"),
+        shadow: assets.load("misc/character-shadow.png"),
+    };
     commands.spawn((
         Camera2d,
-        Transform::from_xyz(3000.0, -3000.0, 1000.0).with_scale(Vec3::splat(1.5)),
+        Transform::from_xyz(2500.0, -2500.0, 1000.0).with_scale(Vec3::splat(1.25)),
         WorldCamera,
     ));
+    commands.spawn((
+        Sprite {
+            image: visuals.grass.clone(),
+            custom_size: Some(bevy::math::Vec2::splat(12_000.0)),
+            image_mode: SpriteImageMode::Tiled {
+                tile_x: true,
+                tile_y: true,
+                stretch_value: 1.0,
+            },
+            ..default()
+        },
+        Transform::from_xyz(2048.0, -2048.0, -100.0),
+    ));
+    commands.spawn((
+        Sprite {
+            image: visuals.fog.clone(),
+            color: Color::srgba(1.0, 1.0, 1.0, 0.52),
+            ..default()
+        },
+        Transform::from_xyz(0.0, 0.0, 20.0),
+        Visibility::Hidden,
+        FogCenter,
+    ));
+    for side in [FogSide::Left, FogSide::Right, FogSide::Top, FogSide::Bottom] {
+        commands.spawn((
+            Sprite::from_color(Color::srgba(0.02, 0.045, 0.0, 0.52), bevy::math::Vec2::ONE),
+            Transform::from_xyz(0.0, 0.0, 20.0),
+            Visibility::Hidden,
+            side,
+        ));
+    }
+    commands.insert_resource(visuals);
 }
 
 fn receive_network(mut model: ResMut<AppModel>) {
@@ -243,71 +405,71 @@ fn advance_time(time: Res<Time>, mut model: ResMut<AppModel>) {
 }
 
 fn animate_world(
-    model: Res<AppModel>,
-    mut entities: Query<(&NetworkEntity, &mut Transform, &mut Visibility)>,
+    mut model: ResMut<AppModel>,
+    mut entities: Query<(
+        &NetworkEntity,
+        &mut Transform,
+        &mut Visibility,
+        Option<&mut Sprite>,
+    )>,
+    mut camera: Query<&mut Transform, (With<WorldCamera>, Without<NetworkEntity>)>,
 ) {
     let simulation_time = model.simulation_time();
-    let client_state = model
-        .entities
-        .get(&format!("game-client-state:{}", model.identity.client_id))
-        .and_then(|entity| {
-            entity
-                .components
-                .iter()
-                .find_map(|component| match component {
-                    protocol::Component::GameClientStateComponentData(value) => Some(value),
-                    _ => None,
-                })
-        });
-    let perspective_id = client_state
-        .and_then(|state| state.perspective_entity_id_override.clone())
-        .or_else(|| {
-            model
-                .controlled_entity()
-                .map(|entity| entity.entity_id.clone())
-        });
-    let spectating = client_state.is_some_and(|state| {
+    let spectating = model.client_state().is_some_and(|state| {
         state.should_spectate_by_default && state.perspective_entity_id_override.is_none()
     });
-    let perspective = perspective_id
-        .as_ref()
-        .and_then(|id| model.entities.get(id))
-        .and_then(|entity| {
-            let radius = component_character(entity)
-                .map(|character| character.observation_radius)
-                .unwrap_or(550.0);
-            entity
-                .position(simulation_time)
-                .map(|position| (position, radius))
-        });
-    for (network, mut transform, mut visibility) in &mut entities {
+    let perspective_position = model
+        .perspective_entity()
+        .and_then(|entity| entity.position(simulation_time));
+    let character_positions = model
+        .entities
+        .values()
+        .filter(|entity| component_character(entity).is_some())
+        .filter_map(|entity| entity.position(simulation_time))
+        .collect::<Vec<_>>();
+    if let Some(snapshot) = &model.snapshot
+        && model.last_centered_simulation.as_ref() != Some(&snapshot.simulation_id)
+        && let Some(position) = perspective_position
+        && let Ok(mut transform) = camera.single_mut()
+    {
+        transform.translation.x = position.x;
+        transform.translation.y = -position.y;
+        model.last_centered_simulation = Some(snapshot.simulation_id.clone());
+    }
+    for (network, mut transform, mut visibility, sprite) in &mut entities {
         let Some(data) = model.entities.get(&network.id) else {
             continue;
         };
         let Some(position) = data.position(simulation_time) else {
             continue;
         };
-        let offset = component_item(data)
+        let sprite_config = component_item(data)
             .and_then(|item| model.item_config(&item.item_config_key))
-            .and_then(|item| {
-                model
-                    .snapshot
-                    .as_ref()?
-                    .configs
-                    .iter()
-                    .find_map(|config| match config {
-                        Config::SpriteConfig(sprite) if sprite.key == item.sprite_config_key => {
-                            Some(sprite.base_offset)
-                        }
-                        _ => None,
-                    })
-            })
+            .and_then(|item| model.sprite_config(&item.sprite_config_key));
+        let offset = sprite_config
+            .map(|sprite| sprite.base_offset)
             .unwrap_or(protocol::Vec2::ZERO);
         transform.translation.x = position.x + offset.x;
         transform.translation.y = -position.y - offset.y;
-        *visibility = if spectating
-            || perspective.is_none_or(|(center, radius)| center.distance(position) <= radius)
-        {
+        transform.translation.z = position.y / 1000.0
+            + sprite_config.map_or(0.0, |sprite| sprite.depth_offset / 10_000.0);
+        if let Some(mut sprite) = sprite {
+            let overlaps_character = component_item(data)
+                .and_then(|item| model.item_config(&item.item_config_key))
+                .and_then(|item| item.collision_config.as_ref())
+                .is_some_and(|collision| {
+                    collision.overlap_height > 0.0
+                        && character_positions
+                            .iter()
+                            .any(|character| character.distance(position) < 75.0)
+                });
+            sprite.color = if overlaps_character {
+                Color::srgba(1.0, 1.0, 1.0, 0.70)
+            } else {
+                Color::WHITE
+            };
+        }
+        *visibility = if spectating || !component_fog(data).is_some_and(|fog| fog.is_stale) {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -320,6 +482,7 @@ fn sync_world(
     mut model: ResMut<AppModel>,
     existing: Query<(Entity, &NetworkEntity)>,
     assets: Res<AssetServer>,
+    visuals: Res<VisualAssets>,
 ) {
     let by_id: HashMap<_, _> = existing
         .iter()
@@ -345,14 +508,7 @@ fn sync_world(
             let Some(config) = model.item_config(&item.item_config_key) else {
                 continue;
             };
-            let sprite_config = model.snapshot.as_ref().and_then(|snapshot| {
-                snapshot.configs.iter().find_map(|value| match value {
-                    Config::SpriteConfig(sprite) if sprite.key == config.sprite_config_key => {
-                        Some(sprite)
-                    }
-                    _ => None,
-                })
-            });
+            let sprite_config = model.sprite_config(&config.sprite_config_key);
             let path = sprite_config
                 .map(|v| v.texture_url.trim_start_matches("/assets/"))
                 .unwrap_or("misc/circle.png");
@@ -360,51 +516,623 @@ fn sync_world(
             let offset = sprite_config
                 .map(|v| v.base_offset)
                 .unwrap_or(protocol::Vec2::ZERO);
-            let depth = (position.y / 6000.0)
-                + sprite_config
-                    .map(|v| v.depth_offset / 10_000.0)
-                    .unwrap_or(0.0);
-            commands.spawn((
-                Sprite::from_image(assets.load(path.to_string())),
-                Transform::from_xyz(position.x + offset.x, -position.y - offset.y, depth)
+            let root = commands
+                .spawn((
+                    Sprite::from_image(assets.load(path.to_string())),
+                    Transform::from_xyz(
+                        position.x + offset.x,
+                        -position.y - offset.y,
+                        position.y / 1000.0,
+                    )
                     .with_scale(Vec3::splat(scale)),
-                NetworkEntity { id: id.clone() },
-            ));
-        } else if let Some(character) = component_character(data) {
-            let color = if data
-                .components
-                .iter()
-                .any(|v| matches!(v, protocol::Component::AgentControlledComponentData(_)))
-            {
-                Color::srgb(0.42, 0.83, 0.68)
-            } else {
-                Color::srgb(0.95, 0.80, 0.35)
-            };
-            commands.spawn((
-                Sprite::from_color(color, bevy::math::Vec2::new(28.0, 42.0)),
-                Transform::from_xyz(position.x, -position.y, position.y / 6000.0 + 0.5),
-                NetworkEntity { id: id.clone() },
-                children![(
-                    Text2d::new(character.name.clone()),
+                    NetworkEntity { id: id.clone() },
+                ))
+                .id();
+            commands.entity(root).with_children(|parent| {
+                parent.spawn((
+                    Sprite {
+                        image: visuals.ring.clone(),
+                        color: Color::srgba(1.0, 1.0, 1.0, 0.92),
+                        ..default()
+                    },
+                    Transform::from_xyz(-offset.x / scale, offset.y / scale, 12.0 / scale)
+                        .with_scale(Vec3::splat(0.20 / scale)),
+                    Visibility::Hidden,
+                    SelectionRing { owner: id.clone() },
+                ));
+                parent.spawn((
+                    Text2d::new(format!(
+                        "{}{}",
+                        config.name,
+                        if item.amount > 1 {
+                            format!(" (x{})", item.amount)
+                        } else {
+                            String::new()
+                        }
+                    )),
                     TextFont {
-                        font_size: 15.0,
+                        font_size: 18.0 / scale,
                         ..default()
                     },
                     TextColor(Color::WHITE),
-                    Transform::from_xyz(0.0, -38.0, 0.1)
-                )],
+                    TextLayout::new_with_justify(Justify::Center),
+                    Anchor::TOP_CENTER,
+                    Transform::from_xyz(-offset.x / scale, -30.0 / scale, 30.0 / scale),
+                    Visibility::Hidden,
+                    ItemLabel { owner: id.clone() },
+                ));
+            });
+        } else if let Some(character) = component_character(data) {
+            let is_agent = component_agent(data).is_some();
+            let equipped = component_inventory(data)
+                .and_then(|inventory| inventory.item_stacks.iter().find(|stack| stack.is_equipped))
+                .map(|stack| stack.item_config_key.as_str());
+            let root = commands
+                .spawn((
+                    Transform::from_xyz(position.x, -position.y, position.y / 1000.0),
+                    Visibility::Inherited,
+                    NetworkEntity { id: id.clone() },
+                ))
+                .id();
+            let layers = character_layer_paths(&character.body_selections, equipped);
+            commands.entity(root).with_children(|parent| {
+                parent.spawn((
+                    Sprite {
+                        image: visuals.ring.clone(),
+                        color: Color::srgba(1.0, 1.0, 1.0, 0.95),
+                        ..default()
+                    },
+                    Transform::from_xyz(0.0, 0.0, 12.0).with_scale(Vec3::splat(0.20)),
+                    Visibility::Hidden,
+                    SelectionRing { owner: id.clone() },
+                ));
+                parent.spawn((
+                    Sprite {
+                        image: visuals.shadow.clone(),
+                        color: Color::srgba(1.0, 1.0, 1.0, 0.45),
+                        ..default()
+                    },
+                    Transform::from_xyz(-2.0, -10.0, -0.01).with_scale(Vec3::new(0.45, 0.35, 1.0)),
+                ));
+                for (path, layer_depth) in layers {
+                    parent.spawn((
+                        Sprite {
+                            image: assets.load(path),
+                            texture_atlas: Some(TextureAtlas {
+                                layout: visuals.atlas.clone(),
+                                index: 10 * 13,
+                            }),
+                            ..default()
+                        },
+                        Transform::from_xyz(0.0, 20.0, layer_depth * 0.0001)
+                            .with_scale(Vec3::splat(1.2)),
+                        CharacterLayer { owner: id.clone() },
+                    ));
+                }
+                let label = format!(
+                    "{}{}{}",
+                    character.facial_expression_emoji.as_deref().unwrap_or(""),
+                    if character.facial_expression_emoji.is_some() {
+                        " "
+                    } else {
+                        ""
+                    },
+                    if is_agent {
+                        format!("{}\n<Agent>", character.name)
+                    } else {
+                        character.name.clone()
+                    }
+                );
+                parent.spawn((
+                    Text2d::new(label),
+                    TextFont {
+                        font_size: 18.0,
+                        ..default()
+                    },
+                    TextColor(if is_agent {
+                        Color::WHITE
+                    } else {
+                        Color::srgb(0.96, 0.82, 0.42)
+                    }),
+                    TextLayout::new_with_justify(Justify::Center),
+                    Anchor::TOP_CENTER,
+                    Transform::from_xyz(0.0, -24.0, 30.0),
+                ));
+            });
+        }
+    }
+}
+
+fn variant_path(value: &str) -> String {
+    value.replace(' ', "_")
+}
+
+fn character_layer_paths(
+    body: &CharacterBodySelections,
+    equipped: Option<&str>,
+) -> Vec<(String, f32)> {
+    let category = if body.body_type == "female" {
+        "female"
+    } else {
+        "male"
+    };
+    let skin = variant_path(&body.skin_color);
+    let mut layers = vec![(
+        format!(
+            "liberated-pixel-cup-characters/spritesheets/body/bodies/{category}/universal/{skin}.png"
+        ),
+        10.0,
+    )];
+    layers.push((
+        "liberated-pixel-cup-characters/spritesheets/legs/pantaloons/male/white.png".into(),
+        20.0,
+    ));
+    layers.push((
+        "liberated-pixel-cup-characters/spritesheets/torso/clothes/sleeveless_laced/male/white.png"
+            .into(),
+        35.0,
+    ));
+    let head_folder = if body.head.as_deref() == Some("heads_human_female") {
+        "human_female"
+    } else {
+        "human_male"
+    };
+    layers.push((
+        format!("liberated-pixel-cup-characters/spritesheets/head/heads/{head_folder}/universal/{skin}.png"),
+        100.0,
+    ));
+    if body.nose.is_some() {
+        layers.push((
+            format!("liberated-pixel-cup-characters/spritesheets/head/nose/straight/{skin}.png"),
+            105.0,
+        ));
+    }
+    if let Some(eyes) = &body.eyes {
+        layers.push((
+            format!(
+                "liberated-pixel-cup-characters/spritesheets/eyes/male/{}.png",
+                variant_path(&eyes.variant)
+            ),
+            106.0,
+        ));
+    }
+    if body.wrinkles.is_some() {
+        layers.push((
+            format!("liberated-pixel-cup-characters/spritesheets/head/wrinkles/{skin}.png"),
+            102.0,
+        ));
+    }
+    if let Some(hair) = &body.hair {
+        let hair_folder = hair.key.strip_prefix("hair_").unwrap_or(&hair.key);
+        layers.push((
+            format!(
+                "liberated-pixel-cup-characters/spritesheets/hair/{hair_folder}/{category}/{}.png",
+                variant_path(&hair.variant)
+            ),
+            120.0,
+        ));
+    }
+    match equipped {
+        Some("axe") => {
+            layers.push((
+                "liberated-pixel-cup-characters/spritesheets/weapon/blunt/waraxe/behind/waraxe.png"
+                    .into(),
+                9.0,
             ));
+            layers.push((
+                "liberated-pixel-cup-characters/spritesheets/weapon/blunt/waraxe/waraxe.png".into(),
+                140.0,
+            ));
+        }
+        Some("hoe") => {
+            layers.push((
+                "liberated-pixel-cup-characters/spritesheets/tools/thrust/background/hoe.png"
+                    .into(),
+                9.0,
+            ));
+            layers.push((
+                "liberated-pixel-cup-characters/spritesheets/tools/thrust/foreground/hoe.png"
+                    .into(),
+                150.0,
+            ));
+        }
+        Some("pickaxe") => {
+            layers.push((
+                "liberated-pixel-cup-characters/spritesheets/tools/smash/universal/behind/pickaxe.png".into(),
+                9.0,
+            ));
+            layers.push((
+                "liberated-pixel-cup-characters/spritesheets/tools/smash/universal/pickaxe.png"
+                    .into(),
+                140.0,
+            ));
+        }
+        _ => {}
+    }
+    layers
+}
+
+fn animate_character_layers(
+    model: Res<AppModel>,
+    mut layers: Query<(&CharacterLayer, &mut Sprite)>,
+) {
+    let time = model.simulation_time();
+    for (layer, mut sprite) in &mut layers {
+        let Some(entity) = model.entities.get(&layer.owner) else {
+            continue;
+        };
+        let Some(character) = component_character(entity) else {
+            continue;
+        };
+        let (row, frame) = character_animation(entity, character, &model, time);
+        if let Some(atlas) = &mut sprite.texture_atlas {
+            atlas.index = row * 13 + frame;
+        }
+    }
+}
+
+fn character_animation(
+    entity: &EntityData,
+    character: &CharacterComponentData,
+    model: &AppModel,
+    time: f64,
+) -> (usize, usize) {
+    let position = entity
+        .components
+        .iter()
+        .find_map(|component| match component {
+            protocol::Component::PositionComponentData(value) => Some(value),
+            _ => None,
+        });
+    let mut direction = (0.0, 1.0);
+    let mut moving = false;
+    if let Some(position) = position
+        && let (Some(first), Some(last)) = (
+            position.position_animation.key_frames.first(),
+            position.position_animation.key_frames.last(),
+        )
+    {
+        direction = (last.value.x - first.value.x, last.value.y - first.value.y);
+        moving = first.value.distance(last.value) > 0.1 && time < last.time;
+    }
+    if let Some(action) = &character.performed_action
+        && time <= action.started_at_simulation_time + action.duration
+    {
+        if let Some(target) = action
+            .target_entity_id
+            .as_ref()
+            .and_then(|id| model.entities.get(id))
+            .and_then(|target| target.position(time))
+            && let Some(here) = entity.position(time)
+        {
+            direction = (target.x - here.x, target.y - here.y);
+        }
+        let direction_index = direction_index(direction);
+        let (base_row, frames, fps) = match action.action_type {
+            ActionType::UseToolToDamageEntity | ActionType::UseToolToKillEntity => (12, 6, 15.0),
+            ActionType::UseEquippedTool => (4, 8, 10.0),
+            _ => (20, 3, 20.0),
+        };
+        let elapsed = (time - action.started_at_simulation_time).max(0.0);
+        return (
+            if base_row == 20 {
+                20
+            } else {
+                base_row + direction_index
+            },
+            ((elapsed * fps) as usize).min(frames - 1),
+        );
+    }
+    let dir = direction_index(direction);
+    let row = 8 + dir;
+    let frame = if moving {
+        (time * 10.0) as usize % 9
+    } else {
+        0
+    };
+    (row, frame)
+}
+
+fn direction_index((x, y): (f32, f32)) -> usize {
+    if x.abs() > y.abs() - 0.01 {
+        if x < 0.0 { 1 } else { 3 }
+    } else if y < 0.0 {
+        0
+    } else {
+        2
+    }
+}
+
+fn update_world_decorations(
+    model: Res<AppModel>,
+    mut rings: Query<(&SelectionRing, &mut Visibility), Without<ItemLabel>>,
+    mut labels: Query<(&ItemLabel, &mut Visibility), Without<SelectionRing>>,
+) {
+    let auto_target = auto_action(&model).and_then(|action| action.target_id().map(str::to_owned));
+    for (ring, mut visibility) in &mut rings {
+        *visibility = if model.selected_entity.as_ref() == Some(&ring.owner)
+            || auto_target.as_ref() == Some(&ring.owner)
+        {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+    for (label, mut visibility) in &mut labels {
+        *visibility = if model.selected_entity.as_ref() == Some(&label.owner)
+            || auto_target.as_ref() == Some(&label.owner)
+        {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
+type FogCenterQuery<'world, 'state> = Query<
+    'world,
+    'state,
+    (&'static mut Transform, &'static mut Visibility),
+    (With<FogCenter>, Without<FogSide>),
+>;
+
+fn update_fog(
+    model: Res<AppModel>,
+    mut center: FogCenterQuery,
+    mut sides: Query<(&FogSide, &mut Transform, &mut Visibility), Without<FogCenter>>,
+) {
+    let Some(perspective) = model.perspective_entity() else {
+        for (_, mut visibility) in &mut center {
+            *visibility = Visibility::Hidden;
+        }
+        for (_, _, mut visibility) in &mut sides {
+            *visibility = Visibility::Hidden;
+        }
+        return;
+    };
+    let Some(position) = perspective.position(model.simulation_time()) else {
+        return;
+    };
+    let radius = component_character(perspective).map_or(750.0, |value| value.observation_radius);
+    if let Ok((mut transform, mut visibility)) = center.single_mut() {
+        transform.translation = Vec3::new(position.x, -position.y, 20.0);
+        transform.scale = Vec3::splat(radius / 512.0);
+        *visibility = Visibility::Inherited;
+    }
+    let outer = radius * 2.0;
+    let extent = 10_000.0;
+    for (side, mut transform, mut visibility) in &mut sides {
+        let (x, y, width, height) = match side {
+            FogSide::Left => (
+                position.x - outer - extent * 0.5,
+                -position.y,
+                extent,
+                extent * 2.0,
+            ),
+            FogSide::Right => (
+                position.x + outer + extent * 0.5,
+                -position.y,
+                extent,
+                extent * 2.0,
+            ),
+            FogSide::Top => (
+                position.x,
+                -position.y + outer + extent * 0.5,
+                outer * 2.0,
+                extent,
+            ),
+            FogSide::Bottom => (
+                position.x,
+                -position.y - outer - extent * 0.5,
+                outer * 2.0,
+                extent,
+            ),
+        };
+        transform.translation = Vec3::new(x, y, 20.0);
+        transform.scale = Vec3::new(width, height, 1.0);
+        *visibility = Visibility::Inherited;
+    }
+}
+
+#[derive(Clone)]
+enum AutoAction {
+    PickUp { target: EntityId },
+    Harvest { target: EntityId, item: String },
+    Plant { target: EntityId, item: String },
+    UseTool { item: String },
+    Stop,
+}
+
+impl AutoAction {
+    fn target_id(&self) -> Option<&str> {
+        match self {
+            Self::PickUp { target, .. }
+            | Self::Harvest { target, .. }
+            | Self::Plant { target, .. } => Some(target),
+            Self::UseTool { .. } | Self::Stop => None,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::PickUp { .. } => "Pick-up".into(),
+            Self::Harvest { item, .. } => format!("Harvest {item}"),
+            Self::Plant { item, .. } => format!("Plant {item}"),
+            Self::UseTool { item } => format!("Use {item}"),
+            Self::Stop => "Stop".into(),
+        }
+    }
+}
+
+fn auto_action(model: &AppModel) -> Option<AutoAction> {
+    let controlled = model.controlled_entity()?;
+    let here = controlled.position(model.simulation_time())?;
+    let equipped = component_inventory(controlled)
+        .and_then(|inventory| inventory.item_stacks.iter().find(|stack| stack.is_equipped))
+        .map(|stack| stack.item_config_key.as_str());
+    let moving = controlled
+        .components
+        .iter()
+        .any(|component| match component {
+            protocol::Component::PositionComponentData(position) => position
+                .position_animation
+                .key_frames
+                .last()
+                .is_some_and(|frame| model.simulation_time() < frame.time),
+            _ => false,
+        });
+    let perspective = model.perspective_entity().and_then(|entity| {
+        Some((
+            entity.position(model.simulation_time())?,
+            component_character(entity).map_or(750.0, |character| character.observation_radius),
+        ))
+    });
+    let mut candidates = model
+        .entities
+        .values()
+        .filter(|entity| entity.entity_id != controlled.entity_id)
+        .filter_map(|entity| {
+            let item = component_item(entity)?;
+            let config = model.item_config(&item.item_config_key)?;
+            let position = entity.position(model.simulation_time())?;
+            if perspective.is_some_and(|(center, radius)| center.distance(position) > radius) {
+                return None;
+            }
+            let distance = position.distance(here);
+            if distance > 300.0 && model.selected_entity.as_ref() != Some(&entity.entity_id) {
+                return None;
+            }
+            let action = if config.storable_config.is_some() {
+                Some(AutoAction::PickUp {
+                    target: entity.entity_id.clone(),
+                })
+            } else if config.damageable_config.as_ref().is_some_and(|damageable| {
+                damageable
+                    .damageable_by_equipped_tool_item_config_key
+                    .as_deref()
+                    == equipped
+            }) {
+                Some(AutoAction::Harvest {
+                    target: entity.entity_id.clone(),
+                    item: config.name.clone(),
+                })
+            } else if config.grower_config.as_ref().is_some_and(|grower| {
+                equipped.is_some_and(|equipped| {
+                    grower
+                        .can_receive_growable_item_config_keys
+                        .iter()
+                        .any(|key| key == equipped)
+                }) && component_grower(entity).is_none_or(|grower| grower.active_growth.is_none())
+            }) {
+                Some(AutoAction::Plant {
+                    target: entity.entity_id.clone(),
+                    item: equipped.unwrap_or("Seeds").to_owned(),
+                })
+            } else {
+                None
+            }?;
+            Some((distance, action))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some(selected) = model.selected_entity.as_ref()
+        && let Some((_, action)) = candidates
+            .iter()
+            .find(|(_, action)| action.target_id() == Some(selected))
+    {
+        return Some(action.clone());
+    }
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, action)| action)
+        .or_else(|| {
+            if model.selected_entity.is_some() {
+                return None;
+            }
+            let key = equipped?;
+            let config = model.item_config(key)?;
+            config.spawn_item_on_use_config.as_ref()?;
+            Some(if moving {
+                AutoAction::Stop
+            } else {
+                AutoAction::UseTool {
+                    item: config.name.clone(),
+                }
+            })
+        })
+}
+
+fn trigger_auto_action(model: &mut AppModel, action: AutoAction) {
+    match action {
+        AutoAction::PickUp { target, .. }
+        | AutoAction::Harvest { target, .. }
+        | AutoAction::Plant { target, .. } => {
+            let here = model
+                .controlled_entity()
+                .and_then(|entity| entity.position(model.simulation_time()))
+                .unwrap_or(protocol::Vec2::ZERO);
+            let target_position = model
+                .entities
+                .get(&target)
+                .and_then(|entity| entity.position(model.simulation_time()))
+                .unwrap_or(here);
+            let dx = here.x - target_position.x;
+            let dy = here.y - target_position.y;
+            let magnitude = (dx * dx + dy * dy).sqrt().max(0.001);
+            let point = protocol::Vec2::new(
+                target_position.x + dx / magnitude * 14.0,
+                target_position.y + dy / magnitude * 14.0,
+            );
+            model.network.send(
+                "MoveToPointRequest",
+                json!({ "point": point, "pendingInteractionEntityId": target }),
+            );
+        }
+        AutoAction::UseTool { .. } => {
+            if let Some(key) = model
+                .controlled_entity()
+                .and_then(component_inventory)
+                .and_then(|inventory| inventory.item_stacks.iter().find(|stack| stack.is_equipped))
+                .map(|stack| stack.item_config_key.clone())
+            {
+                model.network.send(
+                    "UseEquippedToolItemRequest",
+                    json!({ "expectedItemConfigKey": key }),
+                );
+            }
+        }
+        AutoAction::Stop => {
+            if let Some(point) = model
+                .controlled_entity()
+                .and_then(|entity| entity.position(model.simulation_time() + 0.3))
+            {
+                model
+                    .network
+                    .send("MoveToPointRequest", json!({ "point": point }));
+            }
         }
     }
 }
 
 fn game_input(
     buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<WorldCamera>>,
     mut model: ResMut<AppModel>,
 ) {
-    if !buttons.just_pressed(MouseButton::Left) || model.snapshot.is_none() {
+    if model.snapshot.is_none() {
+        return;
+    }
+    if keys.just_pressed(KeyCode::Space) {
+        if let Some(action) = auto_action(&model) {
+            trigger_auto_action(&mut model, action);
+        }
+        return;
+    }
+    let is_select = buttons.just_pressed(MouseButton::Right);
+    if !buttons.just_pressed(MouseButton::Left) && !is_select {
         return;
     }
     let Ok(window) = windows.single() else { return };
@@ -426,12 +1154,11 @@ fn game_input(
                 .position(model.simulation_time())
                 .map(|position| (entity.entity_id.clone(), position.distance(point)))
         })
-        .filter(|(_, distance)| *distance < 55.0)
+        .filter(|(_, distance)| *distance < 105.0)
         .min_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((id, _)) = nearest {
-        model.selected_entity = Some(id);
+    if is_select {
+        model.selected_entity = nearest.map(|(id, _)| id);
     } else {
-        model.selected_entity = None;
         model
             .network
             .send("MoveToPointRequest", json!({ "point": point }));
@@ -469,18 +1196,30 @@ fn camera_controls(
     }
 }
 
-fn ui(mut contexts: EguiContexts, mut model: ResMut<AppModel>) {
+fn ui(
+    mut contexts: EguiContexts,
+    assets: Res<AssetServer>,
+    camera: Query<(&Camera, &GlobalTransform), With<WorldCamera>>,
+    mut model: ResMut<AppModel>,
+) {
+    let ui_textures = load_ui_textures(&mut contexts, &assets, &model);
     let Ok(ctx) = contexts.ctx_mut() else { return };
-    top_bar(ctx, &mut model);
+    configure_ui(ctx);
     if model.snapshot.is_none() {
         simulation_picker(ctx, &mut model);
         return;
     }
-    side_panels(ctx, &mut model);
-    bottom_bar(ctx, &mut model);
+    if let Ok((camera, transform)) = camera.single() {
+        speech_bubbles(ctx, camera, transform, &model);
+    }
+    top_hud(ctx, &mut model, &ui_textures);
+    side_panels(ctx, &mut model, &ui_textures);
+    bottom_bar(ctx, &mut model, &ui_textures);
+    modal_panels(ctx, &mut model);
     if let Some(error) = model.last_error.clone() {
         egui::Window::new("Message")
             .collapsible(false)
+            .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(error);
@@ -491,40 +1230,173 @@ fn ui(mut contexts: EguiContexts, mut model: ResMut<AppModel>) {
     }
 }
 
-fn top_bar(ctx: &egui::Context, model: &mut AppModel) {
-    egui::TopBottomPanel::top("top").show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            ui.heading("BOTFARM");
-            ui.separator();
-            ui.label(&model.connection_status);
-            if let Some(selected) = &model.selected_entity {
-                ui.separator();
-                ui.label(format!(
-                    "Selected: {}",
-                    entity_name(model.entities.get(selected))
-                ));
+fn load_ui_textures(
+    contexts: &mut EguiContexts,
+    assets: &AssetServer,
+    model: &AppModel,
+) -> HashMap<String, egui::TextureId> {
+    let mut paths = HashSet::new();
+    if let Some(snapshot) = &model.snapshot {
+        for config in &snapshot.configs {
+            if let Config::ItemConfig(item) = config {
+                paths.insert(item.icon_url.trim_start_matches("/assets/").to_owned());
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Crafting").clicked() {
-                    model.show_crafting = !model.show_crafting;
-                }
-                if ui.button("Inventory").clicked() {
-                    model.show_inventory = !model.show_inventory;
-                }
-                if ui.button("Activity").clicked() {
-                    model.show_activity = !model.show_activity;
+        }
+    }
+    for entity in model.entities.values() {
+        if let Some(character) = component_character(entity) {
+            let (head, hair) = profile_paths(character);
+            paths.insert(head);
+            if let Some(hair) = hair {
+                paths.insert(hair);
+            }
+        }
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            let id = contexts.add_image(EguiTextureHandle::Strong(
+                assets.load::<Image>(path.clone()),
+            ));
+            (path, id)
+        })
+        .collect()
+}
+
+fn configure_ui(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::light();
+    visuals.override_text_color = Some(egui::Color32::from_rgb(35, 42, 31));
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 155);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(235, 246, 219);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(34, 139, 230);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(34, 139, 230);
+    visuals.window_fill = egui::Color32::from_rgba_unmultiplied(239, 246, 210, 242);
+    visuals.panel_fill = egui::Color32::TRANSPARENT;
+    ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 7.0);
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(16.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(22.0));
+    });
+}
+
+fn glass_frame(alpha: u8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgba_unmultiplied(244, 249, 219, alpha))
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::same(10))
+}
+
+fn top_hud(ctx: &egui::Context, model: &mut AppModel, textures: &HashMap<String, egui::TextureId>) {
+    let screen = ctx.content_rect();
+    egui::Area::new("menu-button".into())
+        .fixed_pos(egui::pos2(5.0, 5.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            if ui
+                .add_sized([40.0, 40.0], egui::Button::new("☰").frame(true))
+                .clicked()
+            {
+                model.show_menu = !model.show_menu;
+            }
+        });
+
+    let characters = model
+        .entities
+        .values()
+        .filter(|entity| component_character(entity).is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    let perspective_id = model
+        .perspective_entity()
+        .map(|entity| entity.entity_id.clone());
+    egui::Area::new("perspective-header".into())
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 5.0])
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            glass_frame(165).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let observing_all = perspective_id.is_none();
+                    let eye = egui::Button::new(egui::RichText::new("ALL").size(12.0)).fill(
+                        if observing_all {
+                            egui::Color32::from_rgb(34, 139, 230)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 135)
+                        },
+                    );
+                    if ui
+                        .add_sized([46.0, 46.0], eye)
+                        .on_hover_text("Spectate all")
+                        .clicked()
+                    {
+                        model.network.send(
+                            "SetShouldSpectateByDefaultRequest",
+                            json!({ "shouldSpectateByDefault": true }),
+                        );
+                        model.network.send(
+                            "SetPerspectiveEntityIdOverrideRequest",
+                            json!({ "perspectiveEntityIdOverride": null }),
+                        );
+                    }
+                    for entity in &characters {
+                        let selected = perspective_id.as_ref() == Some(&entity.entity_id);
+                        if profile_button(
+                            ui,
+                            component_character(entity).unwrap(),
+                            textures,
+                            42.0,
+                            selected,
+                        )
+                        .on_hover_text(format!("View {}'s perspective", entity_name(Some(entity))))
+                        .clicked()
+                        {
+                            model.selected_entity = Some(entity.entity_id.clone());
+                            model.network.send(
+                                "SetShouldSpectateByDefaultRequest",
+                                json!({ "shouldSpectateByDefault": false }),
+                            );
+                            model.network.send(
+                                "SetPerspectiveEntityIdOverrideRequest",
+                                json!({ "perspectiveEntityIdOverride": entity.entity_id }),
+                            );
+                            model.last_centered_simulation = None;
+                        }
+                    }
+                });
+            });
+        });
+
+    egui::Area::new("build-info".into())
+        .fixed_pos(egui::pos2(screen.right() - 190.0, 5.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "Cost ${:.2}   v{}",
+                    model.total_agent_cost(),
+                    env!("CARGO_PKG_VERSION")
+                ));
+                if ui.add_sized([34.0, 34.0], egui::Button::new("?")).clicked() {
+                    model.show_help = true;
                 }
             });
         });
-    });
 }
 
 fn simulation_picker(ctx: &egui::Context, model: &mut AppModel) {
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space(80.0);
-            ui.heading("Multiplayer Game Platform for Generative Agents");
-            ui.label("Rust edition — Bevy, egui, and Axum");
+            ui.heading("Botfarm");
+            ui.label("Multiplayer game platform for generative agents");
             ui.add_space(24.0);
             if ui.button("Refresh simulations").clicked() {
                 model.network.refresh(model.identity.user_secret.clone());
@@ -570,131 +1442,167 @@ fn simulation_picker(ctx: &egui::Context, model: &mut AppModel) {
     });
 }
 
-fn side_panels(ctx: &egui::Context, model: &mut AppModel) {
+fn side_panels(
+    ctx: &egui::Context,
+    model: &mut AppModel,
+    textures: &HashMap<String, egui::TextureId>,
+) {
+    let screen = ctx.content_rect();
+    let top = 100.0;
+    let panel_height = (screen.height() - 185.0).max(260.0);
     if model.show_activity {
-        egui::SidePanel::left("activity")
-            .default_width(260.0)
+        let width = screen.width().mul_add(0.32, 0.0).clamp(275.0, 350.0);
+        egui::Area::new("activity-panel".into())
+            .fixed_pos(egui::pos2(0.0, top))
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                ui.heading("Activity");
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for entry in activity_entries(model).iter().rev().take(100).rev() {
-                            ui.group(|ui| {
-                                ui.small(format!("{:.1}s", entry.time));
-                                if let Some(title) = &entry.title {
-                                    ui.strong(title);
-                                }
-                                if let Some(message) = &entry.message {
-                                    ui.label(message);
-                                }
-                            });
-                        }
+                glass_frame(205).show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.set_min_height(panel_height);
+                    ui.horizontal(|ui| {
+                        ui.heading("Activity");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("×").clicked() {
+                                model.show_activity = false;
+                            }
+                        });
                     });
+                    ui.separator();
+                    let entries = activity_entries(model);
+                    let perspective = model
+                        .perspective_entity()
+                        .map(|entity| entity.entity_id.clone());
+                    egui::ScrollArea::vertical()
+                        .id_salt("activity-scroll")
+                        .stick_to_bottom(true)
+                        .max_height(panel_height - 50.0)
+                        .show(ui, |ui| {
+                            for entry in entries.iter().rev().take(100).rev().filter(|entry| {
+                                if entry.only_show_for_perspective_entity {
+                                    perspective.as_ref() == entry.source_entity_id.as_ref()
+                                } else if let (Some(perspective), Some(observed)) =
+                                    (perspective.as_ref(), entry.observed_by_entity_ids.as_ref())
+                                {
+                                    observed.contains(perspective)
+                                } else {
+                                    true
+                                }
+                            }) {
+                                activity_entry_ui(ui, model, entry, textures);
+                            }
+                        });
+                });
             });
     }
-    if model.show_inventory || model.show_crafting {
-        egui::SidePanel::right("inventory")
-            .default_width(275.0)
+    if model.show_inventory {
+        egui::Area::new("inventory-panel".into())
+            .fixed_pos(egui::pos2(screen.right() - 280.0, top))
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                if model.show_inventory {
-                    inventory_ui(ui, model);
-                }
-                if model.show_crafting {
+                glass_frame(205).show(ui, |ui| {
+                    ui.set_width(260.0);
+                    ui.set_min_height(panel_height);
+                    ui.horizontal(|ui| {
+                        ui.heading("Inventory");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("×").clicked() {
+                                model.show_inventory = false;
+                            }
+                        });
+                    });
                     ui.separator();
-                    crafting_ui(ui, model);
-                }
-                if let Some(id) = model.selected_entity.clone() {
-                    ui.separator();
-                    ui.heading("Inspection");
-                    if let Some(entity) = model.entities.get(&id) {
-                        let name = entity_name(Some(entity));
-                        let item = component_item(entity)
-                            .map(|item| format!("{} ×{}", item.item_config_key, item.amount));
-                        let point = entity
-                            .position(model.simulation_time())
-                            .unwrap_or(protocol::Vec2::ZERO);
-                        ui.label(name);
-                        ui.monospace(&entity.entity_id);
-                        if let Some(item) = item {
-                            ui.label(item);
-                        }
-                        if ui.button("Interact").clicked() {
-                            model.network.send(
-                                "MoveToPointRequest",
-                                json!({ "point": point, "pendingInteractionEntityId": id }),
-                            );
-                        }
+                    if model.show_inventory {
+                        inventory_ui(ui, model, textures, panel_height - 50.0);
                     }
-                }
+                });
+            });
+    }
+    if model.show_crafting {
+        egui::Area::new("crafting-panel".into())
+            .fixed_pos(egui::pos2(screen.right() - 300.0, top))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                glass_frame(220).show(ui, |ui| {
+                    ui.set_width(280.0);
+                    ui.horizontal(|ui| {
+                        ui.heading("Crafting");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("×").clicked() {
+                                model.show_crafting = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    crafting_ui(ui, model, textures);
+                });
             });
     }
 }
 
-fn inventory_ui(ui: &mut egui::Ui, model: &mut AppModel) {
-    ui.heading("Inventory");
-    let stacks = model
+fn inventory_ui(
+    ui: &mut egui::Ui,
+    model: &mut AppModel,
+    textures: &HashMap<String, egui::TextureId>,
+    max_height: f32,
+) {
+    let viewed_id = model
+        .perspective_entity()
+        .map(|entity| entity.entity_id.clone());
+    let controlled_id = model
         .controlled_entity()
+        .map(|entity| entity.entity_id.clone());
+    let stacks = model
+        .perspective_entity()
         .and_then(component_inventory)
         .map(|v| v.item_stacks.clone())
         .unwrap_or_default();
+    let read_only = viewed_id != controlled_id;
     if stacks.is_empty() {
         ui.label("Nothing carried yet. Pick up nearby resources.");
     }
-    for (index, stack) in stacks.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "{} ×{}{}",
-                item_name(model, &stack.item_config_key),
-                stack.amount,
-                if stack.is_equipped { " (equipped)" } else { "" }
-            ));
-            let equippable = model
-                .item_config(&stack.item_config_key)
-                .is_some_and(|v| v.equippable_config.is_some());
-            if equippable
-                && ui
-                    .small_button(if stack.is_equipped {
-                        "Unequip"
-                    } else {
-                        "Equip"
-                    })
-                    .clicked()
-            {
-                model.network.send(
-                    if stack.is_equipped {
-                        "UnequipItemRequest"
-                    } else {
-                        "EquipItemRequest"
-                    },
-                    json!({ "expectedItemConfigKey": stack.item_config_key, "stackIndex": index }),
-                );
-            }
-            if ui.small_button("Drop").clicked() {
-                model.network.send(
-                    "DropItemRequest",
-                    json!({ "itemConfigKey": stack.item_config_key, "stackIndex": index }),
-                );
-            }
-        });
-    }
-    if let Some(equipped) = stacks.iter().find(|v| v.is_equipped)
-        && ui
-            .button(format!(
-                "Use {}",
-                item_name(model, &equipped.item_config_key)
-            ))
-            .clicked()
-    {
-        model.network.send(
-            "UseEquippedToolItemRequest",
-            json!({ "expectedItemConfigKey": equipped.item_config_key }),
-        );
-    }
+    egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+        for (index, stack) in stacks.iter().enumerate() {
+            let config = model.item_config(&stack.item_config_key).cloned();
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgba_unmultiplied(40, 50, 30, 25))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.strong(config.as_ref().map_or(&stack.item_config_key, |value| &value.name));
+                        if let Some(config) = &config {
+                            item_icon(ui, config, textures, 38.0);
+                        }
+                        ui.strong(format!("x{}", stack.amount));
+                        if !read_only && config.as_ref().is_some_and(|value| value.equippable_config.is_some()) {
+                            let symbol = if stack.is_equipped { "Off" } else { "Use" };
+                            if ui.add_sized([35.0, 35.0], egui::Button::new(symbol).fill(egui::Color32::from_rgb(112, 133, 151))).clicked() {
+                                model.network.send(
+                                    if stack.is_equipped { "UnequipItemRequest" } else { "EquipItemRequest" },
+                                    json!({ "expectedItemConfigKey": stack.item_config_key, "stackIndex": index }),
+                                );
+                            }
+                        }
+                        if !read_only && config.as_ref().and_then(|value| value.storable_config.as_ref()).is_some_and(|value| value.can_be_dropped)
+                            && ui.add_sized([35.0, 35.0], egui::Button::new("↓").fill(egui::Color32::from_rgb(112, 133, 151))).clicked()
+                        {
+                            model.network.send(
+                                "DropItemRequest",
+                                json!({ "itemConfigKey": stack.item_config_key, "stackIndex": index, "amountFromStack": null }),
+                            );
+                        }
+                    });
+                });
+        }
+    });
 }
 
-fn crafting_ui(ui: &mut egui::Ui, model: &mut AppModel) {
-    ui.heading("Crafting");
+fn crafting_ui(
+    ui: &mut egui::Ui,
+    model: &mut AppModel,
+    textures: &HashMap<String, egui::TextureId>,
+) {
     let recipes: Vec<_> = model
         .snapshot
         .as_ref()
@@ -708,7 +1616,10 @@ fn crafting_ui(ui: &mut egui::Ui, model: &mut AppModel) {
     for recipe in recipes {
         let craft = recipe.craftable_config.as_ref().unwrap();
         ui.group(|ui| {
-            ui.strong(&recipe.name);
+            ui.horizontal(|ui| {
+                item_icon(ui, &recipe, textures, 36.0);
+                ui.strong(&recipe.name);
+            });
             let cost = craft
                 .crafting_cost
                 .entries
@@ -726,28 +1637,475 @@ fn crafting_ui(ui: &mut egui::Ui, model: &mut AppModel) {
     }
 }
 
-fn bottom_bar(ctx: &egui::Context, model: &mut AppModel) {
-    egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            let response = ui.add_sized(
-                [ui.available_width() - 90.0, 28.0],
-                egui::TextEdit::singleline(&mut model.chat)
-                    .hint_text("Chat, or enter /name and /give-item commands…"),
-            );
-            let send = ui.button("Send").clicked()
-                || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if send && !model.chat.trim().is_empty() {
-                let message = std::mem::take(&mut model.chat);
-                model
-                    .network
-                    .send("AddCharacterMessageRequest", json!({ "message": message }));
-                response.request_focus();
+fn bottom_bar(
+    ctx: &egui::Context,
+    model: &mut AppModel,
+    textures: &HashMap<String, egui::TextureId>,
+) {
+    let screen = ctx.content_rect();
+    let width = (screen.width() - 40.0).clamp(320.0, 620.0);
+    egui::Area::new("bottom-controls".into())
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -7.0])
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_sized(
+                        [46.0, 44.0],
+                        egui::Button::new("Chat").fill(if model.show_activity {
+                            egui::Color32::from_rgb(34, 139, 230)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 180)
+                        }),
+                    )
+                    .on_hover_text("Activity")
+                    .clicked()
+                {
+                    model.show_activity = !model.show_activity;
+                }
+                if ui
+                    .add_sized(
+                        [46.0, 44.0],
+                        egui::Button::new("Craft").fill(if model.show_crafting {
+                            egui::Color32::from_rgb(34, 139, 230)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 180)
+                        }),
+                    )
+                    .on_hover_text("Crafting")
+                    .clicked()
+                {
+                    model.show_crafting = !model.show_crafting;
+                    if model.show_crafting {
+                        model.show_inventory = false;
+                    }
+                }
+                if let Some(action) = auto_action(model) {
+                    let label = action.label();
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 44.0],
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(egui::Color32::from_rgb(34, 139, 230)),
+                        )
+                        .clicked()
+                    {
+                        trigger_auto_action(model, action);
+                    }
+                } else {
+                    ui.add_sized(
+                        [ui.available_width(), 44.0],
+                        egui::Button::new("Move near an item to interact")
+                            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 135)),
+                    );
+                }
+            });
+            glass_frame(185).show(ui, |ui| {
+                ui.set_width(width - 20.0);
+                quick_inventory(ui, model, textures);
+            });
+            glass_frame(185).show(ui, |ui| {
+                ui.set_width(width - 20.0);
+                ui.horizontal(|ui| {
+                    let response = ui.add_sized(
+                        [ui.available_width() - 52.0, 40.0],
+                        egui::TextEdit::singleline(&mut model.chat).hint_text("Chat..."),
+                    );
+                    let send = ui
+                        .add_sized([44.0, 40.0], egui::Button::new("Send"))
+                        .clicked()
+                        || (response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                    if send && !model.chat.trim().is_empty() {
+                        let message = std::mem::take(&mut model.chat);
+                        model
+                            .network
+                            .send("AddCharacterMessageRequest", json!({ "message": message }));
+                        response.request_focus();
+                    }
+                });
+            });
+        });
+}
+
+fn quick_inventory(
+    ui: &mut egui::Ui,
+    model: &mut AppModel,
+    textures: &HashMap<String, egui::TextureId>,
+) {
+    let stacks = model
+        .controlled_entity()
+        .and_then(component_inventory)
+        .map(|inventory| inventory.item_stacks.clone())
+        .unwrap_or_default();
+    let mut seen = HashSet::new();
+    ui.horizontal(|ui| {
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (index, stack) in stacks.iter().enumerate() {
+                    if !seen.insert(stack.item_config_key.clone()) {
+                        continue;
+                    }
+                    let Some(config) = model.item_config(&stack.item_config_key).cloned() else { continue };
+                    if config.equippable_config.as_ref().is_none_or(|value| value.equipment_slot != "Tool") {
+                        continue;
+                    }
+                    let response = icon_button(ui, &config.icon_url, textures, 48.0, stack.is_equipped);
+                    if response.on_hover_text(format!("{} x{}", config.name, stack.amount)).clicked() {
+                        model.network.send(
+                            if stack.is_equipped { "UnequipItemRequest" } else { "EquipItemRequest" },
+                            json!({ "expectedItemConfigKey": stack.item_config_key, "stackIndex": index }),
+                        );
+                    }
+                }
+            });
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add_sized([48.0, 48.0], egui::Button::new("Bag").fill(if model.show_inventory { egui::Color32::from_rgb(34,139,230) } else { egui::Color32::from_rgba_unmultiplied(255,255,255,170) })).clicked() {
+                model.show_inventory = !model.show_inventory;
+                if model.show_inventory {
+                    model.show_crafting = false;
+                }
             }
         });
-        ui.small(
-            "Click ground to move · click an object to inspect · WASD/arrows pan · scroll zoom",
-        );
     });
+}
+
+fn activity_entry_ui(
+    ui: &mut egui::Ui,
+    model: &AppModel,
+    entry: &ActivityStreamEntry,
+    textures: &HashMap<String, egui::TextureId>,
+) {
+    let source = entry
+        .source_entity_id
+        .as_ref()
+        .and_then(|id| model.entities.get(id));
+    ui.horizontal_top(|ui| {
+        if let Some(character) = source.and_then(component_character) {
+            profile_icon(ui, character, textures, 38.0);
+        } else {
+            ui.add_space(40.0);
+        }
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 8.0).max(120.0));
+            ui.strong(activity_title(model, entry));
+            if let Some(message) = &entry.message
+                && matches!(
+                    entry.action_type,
+                    Some(ActionType::Speak | ActionType::Thought)
+                )
+            {
+                egui::Frame::new()
+                    .fill(egui::Color32::WHITE)
+                    .corner_radius(egui::CornerRadius::same(7))
+                    .inner_margin(egui::Margin::same(7))
+                    .show(ui, |ui| {
+                        ui.label(message);
+                    });
+            }
+            if let Some(key) = entry.target_item_config_key.as_ref()
+                && let Some(config) = model.item_config(key)
+            {
+                item_icon(ui, config, textures, 36.0);
+            }
+            ui.small(format_time(entry.time));
+        });
+    });
+    ui.add_space(5.0);
+}
+
+fn activity_title(model: &AppModel, entry: &ActivityStreamEntry) -> String {
+    if let Some(title) = &entry.title {
+        return title.clone();
+    }
+    let perspective = model
+        .perspective_entity()
+        .map(|entity| entity.entity_id.as_str());
+    let source = entry.source_entity_id.as_deref();
+    let source_name = if source.is_some() && source == perspective {
+        "You".into()
+    } else {
+        source
+            .and_then(|id| model.entities.get(id))
+            .map(|entity| entity_name(Some(entity)))
+            .unwrap_or_else(|| "Someone".into())
+    };
+    let target = entry
+        .target_item_config_key
+        .as_deref()
+        .map(|key| item_name(model, key))
+        .unwrap_or_else(|| "item".into());
+    match entry.action_type {
+        Some(ActionType::UseToolToKillEntity) => format!("{source_name} harvested a {target}"),
+        Some(ActionType::UseToolToDamageEntity) => format!("{source_name} damaged a {target}"),
+        Some(ActionType::PlaceGrowableInGrower) => format!("{source_name} planted {target}"),
+        Some(ActionType::DropItem) => format!("{source_name} dropped a {target}"),
+        Some(ActionType::PickUpItem) => format!("{source_name} picked up a {target}"),
+        Some(ActionType::UseEquippedTool) => format!("{source_name} used a {target}"),
+        Some(ActionType::EquipItem) => format!("{source_name} equipped a {target}"),
+        Some(ActionType::UnequipItem) => format!("{source_name} unequipped a {target}"),
+        Some(ActionType::Speak) => format!("{source_name} said..."),
+        Some(ActionType::Thought) => format!("{source_name} thought..."),
+        Some(ActionType::Craft) => format!("{source_name} crafted a {target}"),
+        None => entry.message.clone().unwrap_or_else(|| "Activity".into()),
+    }
+}
+
+fn format_time(seconds: f64) -> String {
+    let seconds = seconds.max(0.0) as u64;
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn speech_bubbles(
+    ctx: &egui::Context,
+    camera: &Camera,
+    camera_transform: &GlobalTransform,
+    model: &AppModel,
+) {
+    let time = model.simulation_time();
+    let perspective = model.perspective_entity().and_then(|entity| {
+        Some((
+            entity.position(time)?,
+            component_character(entity).map_or(750.0, |value| value.observation_radius),
+        ))
+    });
+    for entity in model.entities.values() {
+        let Some(character) = component_character(entity) else {
+            continue;
+        };
+        let Some(message) = character.recent_spoken_messages.last() else {
+            continue;
+        };
+        let age = time - message.sent_simulation_time;
+        if !(0.0..10.0).contains(&age) {
+            continue;
+        }
+        let Some(position) = entity.position(time) else {
+            continue;
+        };
+        if perspective.is_some_and(|(center, radius)| center.distance(position) > radius) {
+            continue;
+        }
+        let Ok(viewport) = camera.world_to_viewport(
+            camera_transform,
+            bevy::math::Vec3::new(position.x, -position.y + 58.0, 0.0),
+        ) else {
+            continue;
+        };
+        let alpha = ((age / 0.25).min(1.0) * ((10.0 - age) / 0.25).min(1.0)).clamp(0.0, 1.0);
+        egui::Area::new(format!("speech:{}:{}", entity.entity_id, message.message_id).into())
+            .fixed_pos(egui::pos2(viewport.x - 90.0, viewport.y - 65.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_max_width(260.0);
+                let fill =
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha) as u8);
+                let stroke = egui::Stroke::new(
+                    2.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(75, 75, 75, (255.0 * alpha) as u8),
+                );
+                let bubble = glass_frame(255).fill(fill).stroke(stroke).show(ui, |ui| {
+                    ui.label(egui::RichText::new(&message.message).strong().color(
+                        egui::Color32::from_rgba_unmultiplied(20, 20, 20, (255.0 * alpha) as u8),
+                    ));
+                });
+                let rect = bubble.response.rect;
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(rect.left() + 24.0, rect.bottom() - 1.0),
+                        egui::pos2(rect.left() + 46.0, rect.bottom() - 1.0),
+                        egui::pos2(rect.left() + 28.0, rect.bottom() + 16.0),
+                    ],
+                    fill,
+                    stroke,
+                ));
+            });
+    }
+}
+
+fn profile_paths(character: &CharacterComponentData) -> (String, Option<String>) {
+    let body = &character.body_selections;
+    let category = if body.body_type == "female" {
+        "female"
+    } else {
+        "male"
+    };
+    let head = if body.head.as_deref() == Some("heads_human_female") {
+        "human_female"
+    } else {
+        "human_male"
+    };
+    let skin = variant_path(&body.skin_color);
+    let head_path = format!(
+        "liberated-pixel-cup-characters/profile-icons/head/heads/{head}/universal/{skin}.png"
+    );
+    let hair_path = body.hair.as_ref().map(|hair| {
+        let folder = hair.key.strip_prefix("hair_").unwrap_or(&hair.key);
+        format!(
+            "liberated-pixel-cup-characters/profile-icons/hair/{folder}/{category}/{}.png",
+            variant_path(&hair.variant)
+        )
+    });
+    (head_path, hair_path)
+}
+
+fn profile_button(
+    ui: &mut egui::Ui,
+    character: &CharacterComponentData,
+    textures: &HashMap<String, egui::TextureId>,
+    size: f32,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(size + 8.0, size + 8.0), egui::Sense::click());
+    ui.painter().rect_filled(
+        rect,
+        5.0,
+        if selected {
+            egui::Color32::from_rgb(34, 139, 230)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 155)
+        },
+    );
+    paint_profile(ui, character, textures, rect.shrink(4.0));
+    response
+}
+
+fn profile_icon(
+    ui: &mut egui::Ui,
+    character: &CharacterComponentData,
+    textures: &HashMap<String, egui::TextureId>,
+    size: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    paint_profile(ui, character, textures, rect);
+    response
+}
+
+fn paint_profile(
+    ui: &egui::Ui,
+    character: &CharacterComponentData,
+    textures: &HashMap<String, egui::TextureId>,
+    rect: egui::Rect,
+) {
+    let (head, hair) = profile_paths(character);
+    paint_path(ui, &head, textures, rect, egui::Color32::WHITE);
+    if let Some(hair) = hair {
+        paint_path(ui, &hair, textures, rect, egui::Color32::WHITE);
+    }
+}
+
+fn item_icon(
+    ui: &mut egui::Ui,
+    config: &ItemConfig,
+    textures: &HashMap<String, egui::TextureId>,
+    size: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    paint_path(
+        ui,
+        config.icon_url.trim_start_matches("/assets/"),
+        textures,
+        rect,
+        egui::Color32::WHITE,
+    );
+    response
+}
+
+fn icon_button(
+    ui: &mut egui::Ui,
+    path: &str,
+    textures: &HashMap<String, egui::TextureId>,
+    size: f32,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    ui.painter().rect_filled(
+        rect,
+        5.0,
+        if selected {
+            egui::Color32::from_rgb(34, 139, 230)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+        },
+    );
+    paint_path(
+        ui,
+        path.trim_start_matches("/assets/"),
+        textures,
+        rect.shrink(4.0),
+        egui::Color32::WHITE,
+    );
+    response
+}
+
+fn paint_path(
+    ui: &egui::Ui,
+    path: &str,
+    textures: &HashMap<String, egui::TextureId>,
+    rect: egui::Rect,
+    tint: egui::Color32,
+) {
+    if let Some(texture) = textures.get(path) {
+        ui.painter().image(
+            *texture,
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            tint,
+        );
+    }
+}
+
+fn modal_panels(ctx: &egui::Context, model: &mut AppModel) {
+    if model.show_help {
+        egui::Window::new("How to Play")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut model.show_help)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                    ui.heading("Explore, gather, craft, and collaborate");
+                    ui.label("Click or tap the ground to move. Click an entity to select it. When an interaction is available, use the large blue action button or press Space.");
+                    ui.separator();
+                    ui.strong("Inventory and crafting");
+                    ui.label("Pick up resources, equip tools from the quick bar, harvest trees with an axe, break boulders with a pickaxe, craft new tools, prepare farm plots with a hoe, plant seeds, and harvest the result.");
+                    ui.separator();
+                    ui.strong("Camera and perspective");
+                    ui.label("Pan with WASD or arrow keys and zoom with the scroll wheel. Use the portraits at the top to switch perspective; the eye button shows the full world.");
+                    ui.separator();
+                    ui.strong("Chat commands");
+                    ui.monospace("/name <name>\n/give-item <item> <amount>\n/reroll <male|female> <skin> <hair>");
+                });
+            });
+    }
+    if model.show_menu {
+        egui::Window::new("Botfarm")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut model.show_menu)
+            .show(ctx, |ui| {
+                ui.heading(&model.connection_status);
+                ui.label("Rust client · Bevy + egui");
+                if ui.button("Open activity").clicked() {
+                    model.show_activity = true;
+                }
+                if ui.button("Open inventory").clicked() {
+                    model.show_inventory = true;
+                }
+                if ui.button("How to play").clicked() {
+                    model.show_help = true;
+                }
+            });
+    }
 }
 
 fn component_item(entity: &EntityData) -> Option<&ItemComponentData> {
@@ -759,6 +2117,24 @@ fn component_item(entity: &EntityData) -> Option<&ItemComponentData> {
 fn component_character(entity: &EntityData) -> Option<&CharacterComponentData> {
     entity.components.iter().find_map(|v| match v {
         protocol::Component::CharacterComponentData(value) => Some(value),
+        _ => None,
+    })
+}
+fn component_agent(entity: &EntityData) -> Option<&AgentControlledComponentData> {
+    entity.components.iter().find_map(|v| match v {
+        protocol::Component::AgentControlledComponentData(value) => Some(value),
+        _ => None,
+    })
+}
+fn component_fog(entity: &EntityData) -> Option<&FogOfWarComponentData> {
+    entity.components.iter().find_map(|v| match v {
+        protocol::Component::FogOfWarComponentData(value) => Some(value),
+        _ => None,
+    })
+}
+fn component_grower(entity: &EntityData) -> Option<&GrowerComponentData> {
+    entity.components.iter().find_map(|v| match v {
+        protocol::Component::GrowerComponentData(value) => Some(value),
         _ => None,
     })
 }

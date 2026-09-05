@@ -163,15 +163,18 @@ impl Default for CharacterBodySelections {
         Self {
             skin_color: "light".into(),
             body_type: "male".into(),
-            head: None,
-            body: None,
-            nose: None,
+            head: Some("heads_human_male".into()),
+            body: Some("body".into()),
+            nose: Some("head_nose_straight".into()),
             wrinkles: None,
             hair: Some(CompositeAnimationSelection {
-                key: "hair_bedhead".into(),
+                key: "hair_spiked".into(),
                 variant: "black".into(),
             }),
-            eyes: None,
+            eyes: Some(CompositeAnimationSelection {
+                key: "eyes".into(),
+                variant: "brown".into(),
+            }),
         }
     }
 }
@@ -222,7 +225,7 @@ fn default_age() -> u32 {
     30
 }
 fn default_observation_radius() -> f32 {
-    550.0
+    750.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
