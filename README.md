@@ -30,6 +30,10 @@ For local development with an agent, copy `.env.local.example` to the ignored
 ./dev.sh client
 ```
 
+Use `./dev.sh web` instead of `./dev.sh client` to hot-reload the Rust client
+as a browser WASM/canvas build. The web launcher uses Trunk on port `3005` and
+connects to the local simulation server configured by `BOTFARM_SERVER_URL`.
+
 The launcher exports `.env.local` only to the selected process. Use `./dev.sh
 doctor` to confirm configuration without displaying the secret.
 

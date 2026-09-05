@@ -1841,11 +1841,15 @@ dependencies = [
  "bevy_egui",
  "botfarm-protocol",
  "crossbeam-channel",
+ "getrandom 0.3.4",
  "rand 0.9.5",
  "reqwest",
+ "serde",
  "serde_json",
  "tungstenite 0.26.2",
- "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

@@ -25,6 +25,18 @@ For the complete local development stack, place secrets in the ignored
 in separate terminals. `./dev.sh doctor` checks the configuration without
 printing secret values.
 
+To run the Bevy client as WebAssembly instead, start the server and then run:
+
+```sh
+./dev.sh web
+```
+
+This uses Trunk to rebuild on changes, serves the canvas client at
+`http://127.0.0.1:3005`, connects it to the configured simulation server, and
+opens the browser. It requires `trunk` and the
+`wasm32-unknown-unknown` Rust target. Override the defaults with
+`BOTFARM_WEB_BIND`, `BOTFARM_WEB_PORT`, and `BOTFARM_SERVER_URL`.
+
 `./dev.sh agent` starts the Rust agent by default. The original Kotlin/Ktor
 implementation remains available unchanged as a reference through `./dev.sh
 agent-kotlin`.

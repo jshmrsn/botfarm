@@ -1,3 +1,7 @@
+#[cfg(not(target_arch = "wasm32"))]
+mod network;
+#[cfg(target_arch = "wasm32")]
+#[path = "network_web.rs"]
 mod network;
 
 use bevy::{
@@ -18,8 +22,8 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
 fn main() {
-    let server_url =
-        std::env::var("BOTFARM_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:5001".into());
+    let server_url = server_url();
+    let asset_path = asset_path(&server_url);
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.72, 0.82, 0.28)))
         .insert_resource(AppModel::new(NetworkClient::new(server_url)))
@@ -27,17 +31,11 @@ fn main() {
         .add_plugins(
             DefaultPlugins
                 .set(AssetPlugin {
-                    file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/../../client/public/assets")
-                        .into(),
+                    file_path: asset_path,
                     ..default()
                 })
                 .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "Botfarm".into(),
-                        resolution: (1280, 800).into(),
-                        resizable: true,
-                        ..default()
-                    }),
+                    primary_window: Some(primary_window()),
                     ..default()
                 }),
         )
@@ -63,6 +61,51 @@ fn main() {
         )
         .add_systems(EguiPrimaryContextPass, ui)
         .run();
+}
+
+fn server_url() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        option_env!("BOTFARM_SERVER_URL")
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                web_sys::window()
+                    .and_then(|window| window.location().origin().ok())
+                    .filter(|origin| origin != "null")
+                    .unwrap_or_else(|| "http://127.0.0.1:5001".into())
+            })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::var("BOTFARM_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:5001".into())
+    }
+}
+
+fn asset_path(server_url: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        format!("{}/assets", server_url.trim_end_matches('/'))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = server_url;
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../client/public/assets").into()
+    }
+}
+
+fn primary_window() -> Window {
+    Window {
+        title: "Botfarm".into(),
+        resolution: (1280, 800).into(),
+        resizable: true,
+        #[cfg(target_arch = "wasm32")]
+        canvas: Some("#botfarm-canvas".into()),
+        #[cfg(target_arch = "wasm32")]
+        fit_canvas_to_parent: true,
+        #[cfg(target_arch = "wasm32")]
+        prevent_default_event_handling: true,
+        ..default()
+    }
 }
 
 #[derive(Resource)]
