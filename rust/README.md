@@ -18,6 +18,11 @@ cargo run -p botfarm-server
 cargo run -p botfarm-client
 ```
 
+For the complete local development stack, place secrets in the ignored
+`.env.local` and use `./dev.sh server`, `./dev.sh agent`, and `./dev.sh client`
+in separate terminals. `./dev.sh doctor` checks the configuration without
+printing secret values.
+
 The server serves art from `client/public/assets`, avoiding a duplicate 366 MB
 asset tree. The old source directories are intentionally retained until API
 consumers have migrated.

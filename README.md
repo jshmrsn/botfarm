@@ -20,6 +20,18 @@ cargo run -p botfarm-server
 cargo run -p botfarm-client
 ```
 
+For local development with an agent, copy `.env.local.example` to the ignored
+`.env.local`, add `BOTFARM_OPENAI_API_KEY`, then run these in separate terminals:
+
+```console
+./dev.sh server
+./dev.sh agent
+./dev.sh client
+```
+
+The launcher exports `.env.local` only to the selected process. Use `./dev.sh
+doctor` to confirm configuration without displaying the secret.
+
 The server listens on `127.0.0.1:5001` and serves the existing art assets. Use
 `BOTFARM_BIND`, `BOTFARM_PUBLIC_DIR`, `BOTFARM_ADMIN_SECRET`, and
 `BOTFARM_SERVER_URL` to override runtime settings. Run the complete validation
