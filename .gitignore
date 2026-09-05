@@ -63,3 +63,7 @@ yarn-error.log*
 
 # Python
 __pycache__
+
+# Rust
+/target
+/replays

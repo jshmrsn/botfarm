@@ -5,6 +5,27 @@
 <h3>Multiplayer Game Platform for Embodying Generative Agents</h3>
 </div>
 
+> **Rust edition:** The active client and simulation server are now a Cargo
+> workspace. The desktop client uses Bevy and egui; the server uses Axum and
+> Tokio. The previous TypeScript/Kotlin implementations remain in-tree as a
+> protocol and migration reference.
+
+## Rust Quick Start
+
+Rust 1.89 or newer is required. From the repository root, start the two
+processes in separate terminals:
+
+```console
+cargo run -p botfarm-server
+cargo run -p botfarm-client
+```
+
+The server listens on `127.0.0.1:5001` and serves the existing art assets. Use
+`BOTFARM_BIND`, `BOTFARM_PUBLIC_DIR`, `BOTFARM_ADMIN_SECRET`, and
+`BOTFARM_SERVER_URL` to override runtime settings. Run the complete validation
+suite with `cargo test --workspace`. See [the Rust workspace guide](rust/README.md)
+for crate boundaries and protocol notes.
+
 ## Mission
 Provide a game simulation platform that can be easily used to embody generative agents built with any technology stack via an API.
 
@@ -49,14 +70,10 @@ See [How to Play](docs/how-to-play.md)
 
 ![Service Diagram](https://github.com/jshmrsn/botfarm/blob/main/docs/images/service-diagram.png?raw=true)
 
-Both client and simulation server are written in type-safe languages (Kotlin and Typescript).
-The first agent implementation is also written in Kotlin, but it communicates with the simulation over HTTP, so other languages could be used to implement agents.
-
-A lightweight entity-component-system architecture is used to implement the game simulation.
-Entity component state is synchronized to the client.
-React is used to render the game's UI, with the goal being to represent the game UI as a function of the game state.
-Similarly, the rendering of the game world uses a thin layer above Phaser3 to represent game visuals as a function of game state.
-Basically, every frame the game describes what sprites should exist and how they should be configured for the current game state, vs. manually creating, updating, and destroying sprites in response to events.
+The active client and simulation server are written in Rust. A shared Serde
+crate keeps request, response, component, config, replay, and WebSocket shapes
+consistent across both processes. The server owns authoritative domain state;
+the client mirrors network entities into Bevy ECS and renders panels with egui.
 
 The project is composed of three major components.
 * **Simulation Server**
@@ -65,27 +82,25 @@ The project is composed of three major components.
         - Frequently sends requests to the agent server for each character controlled by an agent in a simulation
         - Each request includes a subset of game state that is observable by the agent's in-game character
         - The response can contain zero or more interactions that the agent would like its in-game character to carry out
-    - Game simulation is written in a simple vanilla Kotlin framework (no dependency on a complex game engine)
+    - Game simulation is a Rust domain model driven by deterministic tick systems
     - Game state is represented as a list of entities with components
-    - Game state sent to clients with websockets using JSON with delta compression
-    - Game state is updated using tick-based and coroutine-based component systems
-    - Written in Kotlin
-    - Uses Ktor for serving HTTP and websocket connections
+    - Game state is sent to clients over JSON WebSockets
+    - Written in Rust using Axum, Tokio, and Serde
 * **Agent servers**
     - Agent servers implement the HTTP API defined by the simulation server
     - Agent servers could be written in any tech stack / language
     - An agent server can provide multiple agent implementations
     - The current example agent server in this project server is written in Kotlin/Ktor using OpenAI for LLM-based agent logic
 * **Client**
-    - Written in Typescript
-    - UI built with React and the Mantine UI component library
-    - 2D game rendering built with Phaser3 (WebGL with Canvas fallback)
+    - Bevy ECS and renderer for the 2D world, sprites, camera, and input
+    - egui for activity, inventory, crafting, inspection, chat, and simulation selection
+    - Networking runs away from Bevy's frame loop and communicates through channels
 
 ## License 
 This project is licensed under GPLv3 (see the LICENSE file).
 If this license is prohibitive for your use case, please open an issue to discuss further.
 
-## Development Environment
+## Legacy Development Environment
 
 This project was developed with IntelliJ IDEA for both the Kotlin and TypeScript portions. For iterating on Kotlin code, IntelliJ IDEA Community Edition is available for free. For the TypeScript portions of this project, it should be easy to use other IDEs, such as Visual Studio Code, etc..
 
@@ -96,7 +111,7 @@ This project was developed with IntelliJ IDEA for both the Kotlin and TypeScript
 - npm
 
 
-## Running Locally
+## Running the Legacy Stack
 
 > ## API Cost Warning
 > If you provide an OpenAI API key and run a simulation with agents, the API costs can add up very quickly. 
@@ -237,4 +252,3 @@ https://lpc.opengameart.org/
 - [Generative Agents: Interactive Simulacra of Human Behavior](https://github.com/joonspk-research/generative_agents#generative-agents-interactive-simulacra-of-human-behavior)
 - [AI Town: a virtual town where AI characters live, chat and socialize](https://github.com/a16z-infra/ai-town#stack)
 - [AgentSims: An Open-Source Sandbox for Large Language Model Evaluation](https://github.com/py499372727/AgentSims/)
-

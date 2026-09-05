@@ -1,0 +1,17 @@
+[package]
+name = "botfarm-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bevy.workspace = true
+bevy_egui.workspace = true
+botfarm-protocol = { path = "../botfarm-protocol" }
+crossbeam-channel.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tungstenite.workspace = true
+url.workspace = true
