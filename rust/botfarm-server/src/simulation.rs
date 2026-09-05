@@ -35,6 +35,7 @@ pub struct Simulation {
     pub events: broadcast::Sender<String>,
     pending_interactions: Vec<PendingInteraction>,
     agent_sync_in_flight: HashSet<EntityId>,
+    agent_last_activity_index: HashMap<EntityId, usize>,
     next_entity_number: u64,
 }
 
@@ -61,6 +62,7 @@ impl Simulation {
             events,
             pending_interactions: Vec::new(),
             agent_sync_in_flight: HashSet::new(),
+            agent_last_activity_index: HashMap::new(),
             next_entity_number: 0,
         };
         simulation.spawn_initial_world();
@@ -533,12 +535,25 @@ impl Simulation {
         requested: Option<usize>,
         equipped: bool,
     ) -> Result<(), String> {
+        let id = self.player_id(user_id).ok_or("no controlled character")?;
+        self.set_equipped_entity(&id, key, requested, equipped)
+    }
+
+    fn set_equipped_entity(
+        &mut self,
+        id: &str,
+        key: &str,
+        requested: Option<usize>,
+        equipped: bool,
+    ) -> Result<(), String> {
         let config = catalog::item_config(&self.configs, key).ok_or("unknown item")?;
         if config.equippable_config.is_none() {
             return Err("item cannot be equipped".into());
         }
-        let id = self.player_id(user_id).ok_or("no controlled character")?;
-        let entity = self.entities.get_mut(&id).unwrap();
+        let entity = self
+            .entities
+            .get_mut(id)
+            .ok_or("character does not exist")?;
         let inventory = inventory_mut(entity).ok_or("character has no inventory")?;
         let index = requested
             .or_else(|| {
@@ -570,6 +585,11 @@ impl Simulation {
     }
 
     fn craft(&mut self, user_id: &str, key: &str) -> Result<(), String> {
+        let id = self.player_id(user_id).ok_or("no controlled character")?;
+        self.craft_for_entity(&id, key)
+    }
+
+    fn craft_for_entity(&mut self, id: &str, key: &str) -> Result<(), String> {
         let config = catalog::item_config(&self.configs, key)
             .ok_or("unknown item")?
             .clone();
@@ -577,14 +597,17 @@ impl Simulation {
             .craftable_config
             .as_ref()
             .ok_or("item cannot be crafted")?;
-        let id = self.player_id(user_id).ok_or("no controlled character")?;
         let position = self
             .entities
-            .get(&id)
+            .get(id)
             .and_then(|e| e.position(self.simulation_time))
             .unwrap_or(Vec2::ZERO);
-        let inventory = inventory_mut(self.entities.get_mut(&id).unwrap())
-            .ok_or("character has no inventory")?;
+        let inventory = inventory_mut(
+            self.entities
+                .get_mut(id)
+                .ok_or("character does not exist")?,
+        )
+        .ok_or("character has no inventory")?;
         for cost in &craft.crafting_cost.entries {
             let total: u32 = inventory
                 .item_stacks
@@ -606,7 +629,7 @@ impl Simulation {
                 craft.crafting_amount,
                 storable.max_stack_size.unwrap_or(u32::MAX),
             );
-            let entity = self.entities.get(&id).unwrap().clone();
+            let entity = self.entities.get(id).unwrap().clone();
             self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
                 entity_data: entity,
                 simulation_time: self.simulation_time,
@@ -615,7 +638,7 @@ impl Simulation {
             self.spawn_item(key, craft.crafting_amount, position, true);
         }
         self.add_activity(
-            Some(id),
+            Some(id.into()),
             Some(format!("Crafted {}", config.name)),
             Some(ActionType::Craft),
             Some(key.into()),
@@ -631,13 +654,27 @@ impl Simulation {
         requested: Option<u32>,
     ) -> Result<(), String> {
         let id = self.player_id(user_id).ok_or("no controlled character")?;
+        self.drop_item_for_entity(&id, key, index, requested)
+    }
+
+    fn drop_item_for_entity(
+        &mut self,
+        id: &str,
+        key: &str,
+        index: usize,
+        requested: Option<u32>,
+    ) -> Result<(), String> {
         let position = self
             .entities
-            .get(&id)
+            .get(id)
             .and_then(|e| e.position(self.simulation_time))
             .unwrap_or(Vec2::ZERO);
-        let inventory = inventory_mut(self.entities.get_mut(&id).unwrap())
-            .ok_or("character has no inventory")?;
+        let inventory = inventory_mut(
+            self.entities
+                .get_mut(id)
+                .ok_or("character does not exist")?,
+        )
+        .ok_or("character has no inventory")?;
         let stack = inventory
             .item_stacks
             .get(index)
@@ -650,7 +687,7 @@ impl Simulation {
         if inventory.item_stacks[index].amount == 0 {
             inventory.item_stacks.remove(index);
         }
-        let entity = self.entities.get(&id).unwrap().clone();
+        let entity = self.entities.get(id).unwrap().clone();
         self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
             entity_data: entity,
             simulation_time: self.simulation_time,
@@ -666,12 +703,16 @@ impl Simulation {
 
     fn use_equipped(&mut self, user_id: &str) -> Result<(), String> {
         let id = self.player_id(user_id).ok_or("no controlled character")?;
+        self.use_equipped_for_entity(&id)
+    }
+
+    fn use_equipped_for_entity(&mut self, id: &str) -> Result<(), String> {
         let position = self
             .entities
-            .get(&id)
+            .get(id)
             .and_then(|e| e.position(self.simulation_time))
             .unwrap_or(Vec2::ZERO);
-        let key = inventory(self.entities.get(&id).unwrap())
+        let key = inventory(self.entities.get(id).ok_or("character does not exist")?)
             .and_then(|i| i.item_stacks.iter().find(|s| s.is_equipped))
             .map(|s| s.item_config_key.clone())
             .ok_or("no tool equipped")?;
@@ -886,6 +927,10 @@ impl Simulation {
         action: Option<ActionType>,
         item: Option<String>,
     ) {
+        let source_location = source
+            .as_deref()
+            .and_then(|id| self.entities.get(id))
+            .and_then(|entity| entity.position(self.simulation_time));
         let entry = ActivityStreamEntry {
             time: self.simulation_time,
             title: None,
@@ -895,24 +940,33 @@ impl Simulation {
             action_type: action,
             action_result_type: Some(ActionResultType::Success),
             source_entity_id: source,
-            source_location: None,
+            source_location,
             target_entity_id: None,
             target_item_config_key: item,
             only_show_for_perspective_entity: false,
             observed_by_entity_ids: None,
             extra: BTreeMap::new(),
         };
-        let entity = self.entities.get_mut("activity-stream").unwrap();
-        if let Some(stream) = entity.components.iter_mut().find_map(|c| match c {
-            Component::ActivityStreamComponentData(v) => Some(v),
-            _ => None,
-        }) {
-            stream.activity_stream.push(entry);
-            if stream.activity_stream.len() > 300 {
-                stream.activity_stream.remove(0);
+        let (entity, removed_oldest) = {
+            let entity = self.entities.get_mut("activity-stream").unwrap();
+            let mut removed_oldest = false;
+            if let Some(stream) = entity.components.iter_mut().find_map(|c| match c {
+                Component::ActivityStreamComponentData(v) => Some(v),
+                _ => None,
+            }) {
+                stream.activity_stream.push(entry);
+                if stream.activity_stream.len() > 300 {
+                    stream.activity_stream.remove(0);
+                    removed_oldest = true;
+                }
+            }
+            (entity.clone(), removed_oldest)
+        };
+        if removed_oldest {
+            for cursor in self.agent_last_activity_index.values_mut() {
+                *cursor = cursor.saturating_sub(1);
             }
         }
-        let entity = entity.clone();
         self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
             entity_data: entity,
             simulation_time: self.simulation_time,
@@ -969,15 +1023,22 @@ impl Simulation {
             .collect();
         let mut requests = Vec::new();
         for id in agent_ids {
-            if let Some(request) = self.build_agent_sync_request(&id) {
+            let activity_start = self
+                .agent_last_activity_index
+                .get(&id)
+                .copied()
+                .unwrap_or(0);
+            if let Some(request) = self.build_agent_sync_request(&id, activity_start) {
                 self.agent_sync_in_flight.insert(id.clone());
+                self.agent_last_activity_index
+                    .insert(id.clone(), self.activity_stream_len());
                 requests.push((id, request));
             }
         }
         requests
     }
 
-    fn build_agent_sync_request(&self, agent_id: &str) -> Option<Value> {
+    fn build_agent_sync_request(&self, agent_id: &str, activity_start: usize) -> Option<Value> {
         let entity = self.entities.get(agent_id)?;
         let character = entity
             .components
@@ -1011,6 +1072,23 @@ impl Simulation {
                     "entityDestroyed": null
                 })
             })
+            .collect::<Vec<_>>();
+        let recent_activity = self
+            .activity_stream()
+            .into_iter()
+            .flat_map(|stream| stream.activity_stream.iter().skip(activity_start))
+            .filter(|entry| {
+                if !entry.should_report_to_ai {
+                    return false;
+                }
+                if let Some(observers) = &entry.observed_by_entity_ids {
+                    return observers.iter().any(|observer| observer == agent_id);
+                }
+                entry
+                    .source_location
+                    .is_none_or(|location| location.distance(center) <= agent.observation_distance)
+            })
+            .map(agent_activity_value)
             .collect::<Vec<_>>();
         let stacks = inventory
             .item_stacks
@@ -1085,7 +1163,7 @@ impl Simulation {
                 },
                 "newObservations": {
                     "entityObservationEvents": nearby, "scriptExecutionErrors": [],
-                    "movementRecords": [], "activityStreamEntries": [],
+                    "movementRecords": [], "activityStreamEntries": recent_activity,
                     "actionResults": [], "startedActionUniqueIds": []
                 },
                 "gameConstants": { "distanceUnit": "centimeters", "peopleSize": 40.0 },
@@ -1097,6 +1175,23 @@ impl Simulation {
                 "mostRecentCompletedScriptId": null
             }
         }))
+    }
+
+    fn activity_stream(&self) -> Option<&ActivityStreamComponentData> {
+        self.entities
+            .get("activity-stream")?
+            .components
+            .iter()
+            .find_map(|component| match component {
+                Component::ActivityStreamComponentData(stream) => Some(stream),
+                _ => None,
+            })
+    }
+
+    fn activity_stream_len(&self) -> usize {
+        self.activity_stream()
+            .map(|stream| stream.activity_stream.len())
+            .unwrap_or(0)
     }
 
     fn entity_info_value(&self, entity: &EntityData) -> Value {
@@ -1146,40 +1241,184 @@ impl Simulation {
 
     pub fn apply_agent_sync_response(&mut self, agent_id: &str, response: Value) {
         self.agent_sync_in_flight.remove(agent_id);
+        let mut final_status = "Idle".to_owned();
+        let mut final_error = None;
+        let mut action_errors = Vec::new();
         if let Some(outputs) = response.get("outputs").and_then(Value::as_array) {
             for output in outputs {
+                self.record_agent_output_metadata(agent_id, output);
                 if let Some(status) = output.get("agentStatus").and_then(Value::as_str) {
-                    self.update_agent_status(agent_id, status, None);
+                    final_status = status.to_owned();
                 }
                 if let Some(error) = output.get("error").and_then(Value::as_str) {
-                    self.update_agent_status(agent_id, "Error", Some(error));
+                    final_status = "Error".into();
+                    final_error = Some(error.to_owned());
                 }
                 if let Some(actions) = output.get("actions").and_then(Value::as_array) {
                     for action in actions {
-                        if let Some(message) = action.get("speak").and_then(Value::as_str) {
-                            let _ = self.speak_entity(agent_id, message);
-                        }
-                        if let Some(location) = action
-                            .get("walk")
-                            .and_then(|value| value.get("location"))
-                            .and_then(|value| serde_json::from_value::<Vec2>(value.clone()).ok())
-                        {
-                            let _ = self.move_entity(agent_id, location);
-                        }
-                        for key in ["pickUpEntity", "useEquippedToolItemOnEntity"] {
-                            if let Some(target) = action
-                                .get(key)
-                                .and_then(|value| value.get("targetEntityId"))
+                        if let Err(error) = self.apply_agent_action(agent_id, action) {
+                            let action_id = action
+                                .get("actionUniqueId")
                                 .and_then(Value::as_str)
-                            {
-                                let _ = self.interact_entities(agent_id, target);
-                            }
+                                .unwrap_or("unknown");
+                            action_errors.push(format!("{action_id}: {error}"));
                         }
                     }
                 }
             }
         }
-        self.update_agent_status(agent_id, "Idle", None);
+        if !action_errors.is_empty() {
+            final_status = "Error".into();
+            let action_error = action_errors.join("\n");
+            final_error = Some(match final_error {
+                Some(error) => format!("{error}\n{action_error}"),
+                None => action_error,
+            });
+        }
+        self.update_agent_status(agent_id, &final_status, final_error.as_deref());
+    }
+
+    fn record_agent_output_metadata(&mut self, agent_id: &str, output: &Value) {
+        let Some(agent) = self.entities.get_mut(agent_id).and_then(|entity| {
+            entity
+                .components
+                .iter_mut()
+                .find_map(|component| match component {
+                    Component::AgentControlledComponentData(agent) => Some(agent),
+                    _ => None,
+                })
+        }) else {
+            return;
+        };
+        agent.current_action_timeline = Some(output.to_string());
+        let Some(usages) = output.get("promptUsages").and_then(Value::as_array) else {
+            return;
+        };
+        for prompt_usage in usages {
+            let usage = prompt_usage.get("usage").unwrap_or(&Value::Null);
+            let pricing = prompt_usage
+                .get("modelUsagePricing")
+                .unwrap_or(&Value::Null);
+            let input = usage
+                .get("promptTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = usage
+                .get("completionTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let input_price = pricing
+                .get("costPer1kInput")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let output_price = pricing
+                .get("costPer1kOutput")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            agent.total_input_tokens = agent.total_input_tokens.saturating_add(input);
+            agent.total_output_tokens = agent.total_output_tokens.saturating_add(output);
+            agent.total_prompts = agent.total_prompts.saturating_add(1);
+            agent.cost_dollars +=
+                input as f64 / 1_000.0 * input_price + output as f64 / 1_000.0 * output_price;
+        }
+    }
+
+    fn apply_agent_action(&mut self, agent_id: &str, action: &Value) -> Result<(), String> {
+        if let Some(expression) = action.get("facialExpressionEmoji").and_then(Value::as_str) {
+            self.set_facial_expression(agent_id, expression)?;
+        }
+        if let Some(message) = action.get("speak").and_then(Value::as_str) {
+            self.speak_entity(agent_id, message)?;
+        }
+        if let Some(location) = action
+            .get("walk")
+            .and_then(|value| value.get("location"))
+            .map(|value| serde_json::from_value::<Vec2>(value.clone()))
+            .transpose()
+            .map_err(|error| format!("invalid walk location: {error}"))?
+        {
+            self.move_entity(agent_id, location)?;
+        }
+        for key in ["pickUpEntity", "useEquippedToolItemOnEntity"] {
+            if let Some(target) = action
+                .get(key)
+                .and_then(|value| value.get("targetEntityId"))
+                .and_then(Value::as_str)
+            {
+                self.interact_entities(agent_id, target)?;
+            }
+        }
+        if action.get("useEquippedToolItem").is_some() {
+            self.use_equipped_for_entity(agent_id)?;
+        }
+        if let Some(equip) = action.get("equipInventoryItem") {
+            let key = required_str(equip, "itemConfigKey")?;
+            let stack = equip
+                .get("stackIndex")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize);
+            self.set_equipped_entity(agent_id, key, stack, true)?;
+        }
+        if let Some(drop) = action.get("dropInventoryItem") {
+            let key = required_str(drop, "itemConfigKey")?;
+            let stack = drop
+                .get("stackIndex")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .or_else(|| {
+                    self.entities
+                        .get(agent_id)
+                        .and_then(inventory)
+                        .and_then(|inventory| {
+                            inventory
+                                .item_stacks
+                                .iter()
+                                .position(|stack| stack.item_config_key == key)
+                        })
+                })
+                .ok_or("item not in inventory")?;
+            let amount = drop
+                .get("amount")
+                .and_then(Value::as_u64)
+                .map(|value| u32::try_from(value).unwrap_or(u32::MAX));
+            self.drop_item_for_entity(agent_id, key, stack, amount)?;
+        }
+        if let Some(craft) = action.get("craftItem") {
+            self.craft_for_entity(agent_id, required_str(craft, "itemConfigKey")?)?;
+        }
+        // recordThought is consumed by the agent service's private memory. It
+        // intentionally has no public simulation-side effect.
+        Ok(())
+    }
+
+    fn set_facial_expression(&mut self, agent_id: &str, expression: &str) -> Result<(), String> {
+        let expression = expression.trim();
+        if expression.chars().count() > 16 {
+            return Err("facial expression is too long".into());
+        }
+        let entity = self
+            .entities
+            .get_mut(agent_id)
+            .ok_or("character does not exist")?;
+        let character = entity
+            .components
+            .iter_mut()
+            .find_map(|component| match component {
+                Component::CharacterComponentData(character) => Some(character),
+                _ => None,
+            })
+            .ok_or("entity is not a character")?;
+        character.facial_expression_emoji = if expression.is_empty() {
+            None
+        } else {
+            Some(expression.into())
+        };
+        let entity = entity.clone();
+        self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
+            entity_data: entity,
+            simulation_time: self.simulation_time,
+        });
+        Ok(())
     }
 
     pub fn agent_sync_error(&mut self, agent_id: &str, error: &str) {
@@ -1223,6 +1462,31 @@ fn wrap_entity_info(info: Value, id: &str) -> Value {
         "entityInfo": info,
         "serializedAsJavaScript": info.to_string(),
         "javaScriptVariableName": format!("entity_{}", id.replace('-', "_"))
+    })
+}
+
+fn agent_activity_value(entry: &ActivityStreamEntry) -> Value {
+    json!({
+        "time": entry.time,
+        "title": entry.title,
+        "message": entry.message,
+        "longMessage": entry.long_message,
+        "shouldReportToAi": entry.should_report_to_ai,
+        "agentReason": null,
+        "agentUniqueActionId": null,
+        "actionType": entry.action_type,
+        "actionResultType": entry.action_result_type,
+        "actionItemConfigKey": null,
+        "sourceItemConfigKey": null,
+        "sourceLocation": entry.source_location,
+        "sourceEntityId": entry.source_entity_id,
+        "targetEntityId": entry.target_entity_id,
+        "targetItemConfigKey": entry.target_item_config_key,
+        "resultItemConfigKey": null,
+        "resultEntityId": null,
+        "onlyShowForPerspectiveEntity": entry.only_show_for_perspective_entity,
+        "observedByEntityIds": entry.observed_by_entity_ids,
+        "spawnedItems": null
     })
 }
 
@@ -1411,7 +1675,19 @@ mod tests {
             json!({
                 "outputs": [{
                     "agentStatus": "Running",
-                    "actions": [{ "actionUniqueId": "a1", "speak": "Hello from Rust" }]
+                    "actions": [{ "actionUniqueId": "a1", "speak": "Hello from Rust" }],
+                    "promptUsages": [{
+                        "usage": {
+                            "promptTokens": 100,
+                            "completionTokens": 20,
+                            "totalTokens": 120
+                        },
+                        "modelUsagePricing": {
+                            "modelId": "test-model",
+                            "costPer1kInput": 0.001,
+                            "costPer1kOutput": 0.002
+                        }
+                    }]
                 }]
             }),
         );
@@ -1428,5 +1704,74 @@ mod tests {
             character.recent_spoken_messages.last().unwrap().message,
             "Hello from Rust"
         );
+
+        let (_, next_request) = sim.take_agent_sync_requests().pop().unwrap();
+        let activity = &next_request["input"]["newObservations"]["activityStreamEntries"][0];
+        assert_eq!(activity["message"], "Hello from Rust");
+        assert!(activity.get("agentReason").is_some());
+        assert!(activity.get("spawnedItems").is_some());
+        let agent_state = sim
+            .entities
+            .get(agent_id)
+            .unwrap()
+            .components
+            .iter()
+            .find_map(|component| match component {
+                Component::AgentControlledComponentData(value) => Some(value),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(agent_state.total_input_tokens, 100);
+        assert_eq!(agent_state.total_output_tokens, 20);
+        assert_eq!(agent_state.total_prompts, 1);
+        assert!((agent_state.cost_dollars - 0.00014).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn agent_inventory_and_expression_actions_round_trip() {
+        let mut sim = Simulation::new(
+            "test".into(),
+            catalog::scenarios()[1].clone(),
+            "secret".into(),
+            false,
+        );
+        let (agent_id, _) = sim.take_agent_sync_requests().pop().unwrap();
+        let agent_inventory = inventory_mut(sim.entities.get_mut(&agent_id).unwrap()).unwrap();
+        add_stack(agent_inventory, "wood", 25, 50);
+
+        sim.apply_agent_sync_response(
+            &agent_id,
+            json!({
+                "outputs": [{
+                    "agentStatus": "Idle",
+                    "actions": [
+                        { "actionUniqueId": "craft", "craftItem": { "itemConfigKey": "axe" } },
+                        {
+                            "actionUniqueId": "equip",
+                            "equipInventoryItem": { "itemConfigKey": "axe", "stackIndex": null },
+                            "facialExpressionEmoji": "🙂"
+                        }
+                    ]
+                }]
+            }),
+        );
+
+        let agent = sim.entities.get(&agent_id).unwrap();
+        assert!(
+            inventory(agent)
+                .unwrap()
+                .item_stacks
+                .iter()
+                .any(|stack| stack.item_config_key == "axe" && stack.is_equipped)
+        );
+        let character = agent
+            .components
+            .iter()
+            .find_map(|component| match component {
+                Component::CharacterComponentData(value) => Some(value),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(character.facial_expression_emoji.as_deref(), Some("🙂"));
     }
 }

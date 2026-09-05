@@ -8,13 +8,15 @@ browser/Kotlin stack:
 | `botfarm-protocol` | Serde request/response, entity-component, config, replay, and WebSocket types |
 | `botfarm-server` | Axum routes, WebSockets, simulation lifecycle and tick loop, multiplayer game rules |
 | `botfarm-client` | Bevy ECS/rendering/input, background HTTP/WebSocket transport, egui panels |
+| `botfarm-agent` | Axum `/api/sync` agent service, OpenAI Responses API integration, memory, and validated JSON actions |
 
 ## Run
 
-From the repository root, use two terminals:
+From the repository root, use three terminals:
 
 ```sh
 cargo run -p botfarm-server
+cargo run -p botfarm-agent
 cargo run -p botfarm-client
 ```
 
@@ -22,6 +24,10 @@ For the complete local development stack, place secrets in the ignored
 `.env.local` and use `./dev.sh server`, `./dev.sh agent`, and `./dev.sh client`
 in separate terminals. `./dev.sh doctor` checks the configuration without
 printing secret values.
+
+`./dev.sh agent` starts the Rust agent by default. The original Kotlin/Ktor
+implementation remains available unchanged as a reference through `./dev.sh
+agent-kotlin`.
 
 The server serves art from `client/public/assets`, avoiding a duplicate 366 MB
 asset tree. The old source directories are intentionally retained until API
@@ -34,8 +40,16 @@ consumers have migrated.
 | `BOTFARM_BIND` | `127.0.0.1:5001` | Axum listen address |
 | `BOTFARM_PUBLIC_DIR` | `client/public` | Static asset root |
 | `BOTFARM_ADMIN_SECRET` | unset | Enables admin-secret validation |
-| `BOTFARM_AGENT_SERVER_ENDPOINT` | `http://127.0.0.1:5002` | Existing `/api/sync` agent service |
+| `BOTFARM_AGENT_SERVER_ENDPOINT` | `http://127.0.0.1:5002` | Simulation server's `/api/sync` agent service |
 | `BOTFARM_SERVER_URL` | `http://127.0.0.1:5001` | Client HTTP/WebSocket origin |
+| `BOTFARM_AGENT_BIND` | `127.0.0.1:5002` | Rust agent listen address |
+| `BOTFARM_OPENAI_API_KEY` | unset | OpenAI API key (load from ignored `.env.local`) |
+| `BOTFARM_OPENAI_MODEL` | `gpt-5.6-luna` | Responses API model used for decisions |
+| `BOTFARM_OPENAI_REASONING_EFFORT` | `low` | Model reasoning effort |
+| `BOTFARM_AGENT_COOLDOWN_SECONDS` | `5` | Minimum time between model calls for each agent |
+| `BOTFARM_OPENAI_BASE_URL` | `https://api.openai.com/v1` | Responses-compatible API base URL |
+| `BOTFARM_OPENAI_INPUT_COST_PER_MILLION` | `0.20` for the default model | Input-token price used by legacy cost accounting |
+| `BOTFARM_OPENAI_OUTPUT_COST_PER_MILLION` | `1.20` for the default model | Output-token price used by legacy cost accounting |
 
 ## Protocol compatibility
 

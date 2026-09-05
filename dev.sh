@@ -12,7 +12,7 @@ if [[ -f "$LOCAL_ENV_FILE" ]]; then
 fi
 
 usage() {
-  echo "Usage: ./dev.sh <server|client|agent|doctor>"
+  echo "Usage: ./dev.sh <server|client|agent|agent-rust|agent-kotlin|doctor>"
   echo "Run server, client, and agent in separate terminals for the full local stack."
 }
 
@@ -25,7 +25,11 @@ case "${1:-}" in
     cd "$PROJECT_DIR"
     exec cargo run -p botfarm-client
     ;;
-  agent)
+  agent|agent-rust)
+    cd "$PROJECT_DIR"
+    exec cargo run -p botfarm-agent
+    ;;
+  agent-kotlin)
     cd "$PROJECT_DIR/agent-servers/agent-server-kotlin"
     exec ./gradlew run
     ;;
@@ -38,6 +42,7 @@ case "${1:-}" in
     fi
     echo "Simulation server: ${BOTFARM_SERVER_URL:-http://127.0.0.1:5001}"
     echo "Agent endpoint: ${BOTFARM_AGENT_SERVER_ENDPOINT:-http://127.0.0.1:5002}"
+    echo "OpenAI model: ${BOTFARM_OPENAI_MODEL:-gpt-5.6-luna}"
     ;;
   *)
     usage >&2

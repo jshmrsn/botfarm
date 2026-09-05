@@ -3,6 +3,7 @@ members = [
     "rust/botfarm-protocol",
     "rust/botfarm-server",
     "rust/botfarm-client",
+    "rust/botfarm-agent",
 ]
 resolver = "2"
 

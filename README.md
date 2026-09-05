@@ -5,18 +5,19 @@
 <h3>Multiplayer Game Platform for Embodying Generative Agents</h3>
 </div>
 
-> **Rust edition:** The active client and simulation server are now a Cargo
-> workspace. The desktop client uses Bevy and egui; the server uses Axum and
-> Tokio. The previous TypeScript/Kotlin implementations remain in-tree as a
-> protocol and migration reference.
+> **Rust edition:** The active client, simulation server, and OpenAI agent are
+> now a Cargo workspace. The desktop client uses Bevy and egui; both services
+> use Axum and Tokio. The previous TypeScript/Kotlin implementations remain
+> in-tree as protocol and migration references.
 
 ## Rust Quick Start
 
-Rust 1.89 or newer is required. From the repository root, start the two
+Rust 1.89 or newer is required. From the repository root, start the three
 processes in separate terminals:
 
 ```console
 cargo run -p botfarm-server
+cargo run -p botfarm-agent
 cargo run -p botfarm-client
 ```
 
@@ -31,6 +32,9 @@ For local development with an agent, copy `.env.local.example` to the ignored
 
 The launcher exports `.env.local` only to the selected process. Use `./dev.sh
 doctor` to confirm configuration without displaying the secret.
+
+`./dev.sh agent` is the Rust agent. The original Kotlin/Ktor agent has not been
+removed and can still be run for comparison with `./dev.sh agent-kotlin`.
 
 The server listens on `127.0.0.1:5001` and serves the existing art assets. Use
 `BOTFARM_BIND`, `BOTFARM_PUBLIC_DIR`, `BOTFARM_ADMIN_SECRET`, and
@@ -75,7 +79,7 @@ See [How to Play](docs/how-to-play.md)
 - Repeatable scenario system (using Kotlin code as configuration).
 - Replay system with timeline scrubbing support.
 - Playable on both desktop and mobile browsers.
-- Full example agents written in Kotlin based on GPT-4, one based on using GPT-4 function calling to generate lists of actions, and another using GPT-4 to generate JavaScript behavior scripts.
+- A Rust/OpenAI example agent using structured JSON actions, with the earlier Kotlin GPT action/script agents retained for reference.
 - Minimal example agent written in Python
 
 ## Project Architecture
@@ -102,7 +106,8 @@ The project is composed of three major components.
     - Agent servers implement the HTTP API defined by the simulation server
     - Agent servers could be written in any tech stack / language
     - An agent server can provide multiple agent implementations
-    - The current example agent server in this project server is written in Kotlin/Ktor using OpenAI for LLM-based agent logic
+    - The default agent is written in Rust with Axum and uses the OpenAI Responses API with structured JSON actions
+    - The previous Kotlin/Ktor agent remains under `agent-servers/agent-server-kotlin` as a reference implementation
 * **Client**
     - Bevy ECS and renderer for the 2D world, sprites, camera, and input
     - egui for activity, inventory, crafting, inspection, chat, and simulation selection
