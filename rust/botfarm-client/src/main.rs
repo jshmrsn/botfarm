@@ -8,7 +8,7 @@ use bevy::{
 };
 use bevy_egui::{
     EguiContexts, EguiPlugin, EguiPrimaryContextPass, EguiTextureHandle, egui,
-    input::egui_wants_any_pointer_input,
+    input::{egui_wants_any_keyboard_input, egui_wants_any_pointer_input},
 };
 use botfarm_protocol::{self as protocol, *};
 use network::{NetworkClient, NetworkEvent};
@@ -22,6 +22,7 @@ fn main() {
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.72, 0.82, 0.28)))
         .insert_resource(AppModel::new(NetworkClient::new(server_url)))
+        .init_resource::<PointerGesture>()
         .add_plugins(
             DefaultPlugins
                 .set(AssetPlugin {
@@ -52,7 +53,10 @@ fn main() {
                 update_world_decorations.after(animate_world),
                 update_fog.after(animate_world),
                 game_input.run_if(not(egui_wants_any_pointer_input)),
-                camera_controls,
+                action_keyboard_input.run_if(not(egui_wants_any_keyboard_input)),
+                camera_controls
+                    .run_if(not(egui_wants_any_pointer_input))
+                    .run_if(not(egui_wants_any_keyboard_input)),
             ),
         )
         .add_systems(EguiPrimaryContextPass, ui)
@@ -139,6 +143,13 @@ impl AppModel {
         self.entities.values().find(|entity| entity.components.iter().any(|component| matches!(component, protocol::Component::UserControlledComponentData(value) if value.user_id == self.identity.user_id)))
     }
 
+    fn active_controlled_entity(&self) -> Option<&EntityData> {
+        let controlled = self.controlled_entity()?;
+        self.perspective_entity()
+            .filter(|perspective| perspective.entity_id == controlled.entity_id)
+            .map(|_| controlled)
+    }
+
     fn item_config(&self, key: &str) -> Option<&ItemConfig> {
         self.snapshot
             .as_ref()?
@@ -210,6 +221,45 @@ struct NetworkEntity {
 #[derive(Component)]
 struct WorldCamera;
 
+const POINTER_DRAG_THRESHOLD: f32 = 6.0;
+const MIN_CAMERA_SCALE: f32 = 0.35;
+const MAX_CAMERA_SCALE: f32 = 4.0;
+
+#[derive(Resource, Default)]
+struct PointerGesture {
+    press_position: Option<bevy::math::Vec2>,
+    last_position: Option<bevy::math::Vec2>,
+    dragging: bool,
+}
+
+impl PointerGesture {
+    fn press(&mut self, position: bevy::math::Vec2) {
+        self.press_position = Some(position);
+        self.last_position = Some(position);
+        self.dragging = false;
+    }
+
+    fn update(&mut self, position: bevy::math::Vec2) -> Option<bevy::math::Vec2> {
+        let press_position = self.press_position?;
+        let last_position = self.last_position.replace(position)?;
+        if !self.dragging && position.distance(press_position) >= POINTER_DRAG_THRESHOLD {
+            self.dragging = true;
+            return Some(position - press_position);
+        }
+        self.dragging.then_some(position - last_position)
+    }
+
+    fn release(&mut self, position: bevy::math::Vec2) -> bool {
+        let is_click = self.press_position.is_some_and(|press_position| {
+            !self.dragging && position.distance(press_position) < POINTER_DRAG_THRESHOLD
+        });
+        self.press_position = None;
+        self.last_position = None;
+        self.dragging = false;
+        is_click
+    }
+}
+
 #[derive(Resource)]
 struct VisualAssets {
     atlas: Handle<TextureAtlasLayout>,
@@ -266,7 +316,11 @@ fn setup(
     };
     commands.spawn((
         Camera2d,
-        Transform::from_xyz(2500.0, -2500.0, 1000.0).with_scale(Vec3::splat(1.25)),
+        Projection::Orthographic(OrthographicProjection {
+            scale: 1.25,
+            ..OrthographicProjection::default_2d()
+        }),
+        Transform::from_xyz(2500.0, -2500.0, 1000.0),
         WorldCamera,
     ));
     commands.spawn((
@@ -965,7 +1019,7 @@ impl AutoAction {
 }
 
 fn auto_action(model: &AppModel) -> Option<AutoAction> {
-    let controlled = model.controlled_entity()?;
+    let controlled = model.active_controlled_entity()?;
     let here = controlled.position(model.simulation_time())?;
     let equipped = component_inventory(controlled)
         .and_then(|inventory| inventory.item_stacks.iter().find(|stack| stack.is_equipped))
@@ -1069,7 +1123,7 @@ fn trigger_auto_action(model: &mut AppModel, action: AutoAction) {
         | AutoAction::Harvest { target, .. }
         | AutoAction::Plant { target, .. } => {
             let here = model
-                .controlled_entity()
+                .active_controlled_entity()
                 .and_then(|entity| entity.position(model.simulation_time()))
                 .unwrap_or(protocol::Vec2::ZERO);
             let target_position = model
@@ -1091,7 +1145,7 @@ fn trigger_auto_action(model: &mut AppModel, action: AutoAction) {
         }
         AutoAction::UseTool { .. } => {
             if let Some(key) = model
-                .controlled_entity()
+                .active_controlled_entity()
                 .and_then(component_inventory)
                 .and_then(|inventory| inventory.item_stacks.iter().find(|stack| stack.is_equipped))
                 .map(|stack| stack.item_config_key.clone())
@@ -1104,7 +1158,7 @@ fn trigger_auto_action(model: &mut AppModel, action: AutoAction) {
         }
         AutoAction::Stop => {
             if let Some(point) = model
-                .controlled_entity()
+                .active_controlled_entity()
                 .and_then(|entity| entity.position(model.simulation_time() + 0.3))
             {
                 model
@@ -1117,32 +1171,47 @@ fn trigger_auto_action(model: &mut AppModel, action: AutoAction) {
 
 fn game_input(
     buttons: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<WorldCamera>>,
+    mut cameras: Query<(&Camera, &GlobalTransform, &mut Transform, &Projection), With<WorldCamera>>,
+    mut gesture: ResMut<PointerGesture>,
     mut model: ResMut<AppModel>,
 ) {
     if model.snapshot.is_none() {
         return;
     }
-    if keys.just_pressed(KeyCode::Space) {
-        if let Some(action) = auto_action(&model) {
-            trigger_auto_action(&mut model, action);
-        }
-        return;
-    }
-    let is_select = buttons.just_pressed(MouseButton::Right);
-    if !buttons.just_pressed(MouseButton::Left) && !is_select {
+    let primary_pressed = buttons.just_pressed(MouseButton::Left);
+    let primary_held = buttons.pressed(MouseButton::Left);
+    let primary_released = buttons.just_released(MouseButton::Left);
+    let select_released = buttons.just_released(MouseButton::Right);
+    if !primary_pressed && !primary_held && !primary_released && !select_released {
         return;
     }
     let Ok(window) = windows.single() else { return };
     let Some(cursor) = window.cursor_position() else {
         return;
     };
-    let Ok((camera, transform)) = cameras.single() else {
+    let Ok((camera, global_transform, mut transform, projection)) = cameras.single_mut() else {
         return;
     };
-    let Ok(world) = camera.viewport_to_world_2d(transform, cursor) else {
+
+    if primary_pressed {
+        gesture.press(cursor);
+        return;
+    }
+    if primary_held {
+        if let Some(delta) = gesture.update(cursor) {
+            let scale = orthographic_scale(projection);
+            transform.translation.x -= delta.x * scale;
+            transform.translation.y += delta.y * scale;
+        }
+        return;
+    }
+
+    let primary_click = primary_released && gesture.release(cursor);
+    if !primary_click && !select_released {
+        return;
+    }
+    let Ok(world) = camera.viewport_to_world_2d(global_transform, cursor) else {
         return;
     };
     let point = protocol::Vec2::new(world.x, -world.y);
@@ -1156,12 +1225,20 @@ fn game_input(
         })
         .filter(|(_, distance)| *distance < 105.0)
         .min_by(|a, b| a.1.total_cmp(&b.1));
-    if is_select {
+    if select_released {
         model.selected_entity = nearest.map(|(id, _)| id);
-    } else {
+    } else if model.active_controlled_entity().is_some() {
         model
             .network
             .send("MoveToPointRequest", json!({ "point": point }));
+    }
+}
+
+fn action_keyboard_input(keys: Res<ButtonInput<KeyCode>>, mut model: ResMut<AppModel>) {
+    if keys.just_pressed(KeyCode::Space)
+        && let Some(action) = auto_action(&model)
+    {
+        trigger_auto_action(&mut model, action);
     }
 }
 
@@ -1169,9 +1246,9 @@ fn camera_controls(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mut wheel: MessageReader<bevy::input::mouse::MouseWheel>,
-    mut camera: Query<&mut Transform, With<WorldCamera>>,
+    mut camera: Query<(&mut Transform, &mut Projection), With<WorldCamera>>,
 ) {
-    let Ok(mut transform) = camera.single_mut() else {
+    let Ok((mut transform, mut projection)) = camera.single_mut() else {
         return;
     };
     let mut direction = bevy::math::Vec2::ZERO;
@@ -1187,13 +1264,27 @@ fn camera_controls(
     if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
         direction.y -= 1.0;
     }
-    let camera_scale = transform.scale.x;
+    let Projection::Orthographic(orthographic) = &mut *projection else {
+        return;
+    };
+    let camera_scale = orthographic.scale;
     transform.translation +=
         (direction.normalize_or_zero() * 600.0 * time.delta_secs() * camera_scale).extend(0.0);
     for event in wheel.read() {
-        let factor = (1.0 - event.y * 0.12).clamp(0.6, 1.4);
-        transform.scale = (transform.scale * factor).clamp(Vec3::splat(0.35), Vec3::splat(4.0));
+        orthographic.scale = zoom_scale(orthographic.scale, event.y);
     }
+}
+
+fn orthographic_scale(projection: &Projection) -> f32 {
+    match projection {
+        Projection::Orthographic(projection) => projection.scale,
+        _ => 1.0,
+    }
+}
+
+fn zoom_scale(current: f32, wheel_delta: f32) -> f32 {
+    let factor = (1.0 - wheel_delta * 0.12).clamp(0.6, 1.4);
+    (current * factor).clamp(MIN_CAMERA_SCALE, MAX_CAMERA_SCALE)
 }
 
 fn ui(
@@ -1603,6 +1694,7 @@ fn crafting_ui(
     model: &mut AppModel,
     textures: &HashMap<String, egui::TextureId>,
 ) {
+    let can_control = model.active_controlled_entity().is_some();
     let recipes: Vec<_> = model
         .snapshot
         .as_ref()
@@ -1628,7 +1720,11 @@ fn crafting_ui(
                 .collect::<Vec<_>>()
                 .join(", ");
             ui.label(format!("Cost: {cost}"));
-            if ui.button("Craft").clicked() {
+            if ui
+                .add_enabled(can_control, egui::Button::new("Craft"))
+                .on_disabled_hover_text("Crafting is unavailable while spectating")
+                .clicked()
+            {
                 model
                     .network
                     .send("CraftItemRequest", json!({ "itemConfigKey": recipe.key }));
@@ -1698,10 +1794,15 @@ fn bottom_bar(
                         trigger_auto_action(model, action);
                     }
                 } else {
-                    ui.add_sized(
-                        [ui.available_width(), 44.0],
-                        egui::Button::new("Move near an item to interact")
-                            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 135)),
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(if model.active_controlled_entity().is_some() {
+                            "Move near an item to interact"
+                        } else {
+                            "Spectating"
+                        })
+                        .min_size(egui::vec2(ui.available_width(), 44.0))
+                        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 135)),
                     );
                 }
             });
@@ -1711,23 +1812,26 @@ fn bottom_bar(
             });
             glass_frame(185).show(ui, |ui| {
                 ui.set_width(width - 20.0);
-                ui.horizontal(|ui| {
-                    let response = ui.add_sized(
-                        [ui.available_width() - 52.0, 40.0],
-                        egui::TextEdit::singleline(&mut model.chat).hint_text("Chat..."),
-                    );
-                    let send = ui
-                        .add_sized([44.0, 40.0], egui::Button::new("Send"))
-                        .clicked()
-                        || (response.lost_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-                    if send && !model.chat.trim().is_empty() {
-                        let message = std::mem::take(&mut model.chat);
-                        model
-                            .network
-                            .send("AddCharacterMessageRequest", json!({ "message": message }));
-                        response.request_focus();
-                    }
+                let can_control = model.active_controlled_entity().is_some();
+                ui.add_enabled_ui(can_control, |ui| {
+                    ui.horizontal(|ui| {
+                        let response = ui.add_sized(
+                            [ui.available_width() - 52.0, 40.0],
+                            egui::TextEdit::singleline(&mut model.chat).hint_text("Chat..."),
+                        );
+                        let send = ui
+                            .add_sized([44.0, 40.0], egui::Button::new("Send"))
+                            .clicked()
+                            || (response.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                        if send && !model.chat.trim().is_empty() {
+                            let message = std::mem::take(&mut model.chat);
+                            model
+                                .network
+                                .send("AddCharacterMessageRequest", json!({ "message": message }));
+                            response.request_focus();
+                        }
+                    });
                 });
             });
         });
@@ -1739,7 +1843,7 @@ fn quick_inventory(
     textures: &HashMap<String, egui::TextureId>,
 ) {
     let stacks = model
-        .controlled_entity()
+        .active_controlled_entity()
         .and_then(component_inventory)
         .map(|inventory| inventory.item_stacks.clone())
         .unwrap_or_default();
@@ -1901,7 +2005,8 @@ fn speech_bubbles(
         let alpha = ((age / 0.25).min(1.0) * ((10.0 - age) / 0.25).min(1.0)).clamp(0.0, 1.0);
         egui::Area::new(format!("speech:{}:{}", entity.entity_id, message.message_id).into())
             .fixed_pos(egui::pos2(viewport.x - 90.0, viewport.y - 65.0))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Background)
+            .interactable(false)
             .show(ctx, |ui| {
                 ui.set_max_width(260.0);
                 let fill =
@@ -2079,7 +2184,7 @@ fn modal_panels(ctx: &egui::Context, model: &mut AppModel) {
                     ui.label("Pick up resources, equip tools from the quick bar, harvest trees with an axe, break boulders with a pickaxe, craft new tools, prepare farm plots with a hoe, plant seeds, and harvest the result.");
                     ui.separator();
                     ui.strong("Camera and perspective");
-                    ui.label("Pan with WASD or arrow keys and zoom with the scroll wheel. Use the portraits at the top to switch perspective; the eye button shows the full world.");
+                    ui.label("Drag the world to pan, or use WASD/arrow keys while chat is not focused. Zoom with the scroll wheel. Use the portraits at the top to switch perspective; the eye button shows the full world.");
                     ui.separator();
                     ui.strong("Chat commands");
                     ui.monospace("/name <name>\n/give-item <item> <amount>\n/reroll <male|female> <skin> <hair>");
@@ -2177,4 +2282,44 @@ fn item_name(model: &AppModel, key: &str) -> String {
 }
 fn id(prefix: &str) -> String {
     format!("{prefix}-{:016x}", rand::rng().random::<u64>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_press_waits_for_release_before_becoming_a_click() {
+        let mut gesture = PointerGesture::default();
+        let start = bevy::math::Vec2::new(50.0, 80.0);
+        gesture.press(start);
+
+        assert!(
+            gesture
+                .update(start + bevy::math::Vec2::splat(2.0))
+                .is_none()
+        );
+        assert!(gesture.release(start + bevy::math::Vec2::splat(2.0)));
+    }
+
+    #[test]
+    fn pointer_drag_pans_and_does_not_click() {
+        let mut gesture = PointerGesture::default();
+        let start = bevy::math::Vec2::new(50.0, 80.0);
+        gesture.press(start);
+
+        assert_eq!(
+            gesture.update(start + bevy::math::Vec2::new(10.0, -8.0)),
+            Some(bevy::math::Vec2::new(10.0, -8.0))
+        );
+        assert!(!gesture.release(start + bevy::math::Vec2::new(10.0, -8.0)));
+    }
+
+    #[test]
+    fn zoom_scale_stays_inside_render_safe_bounds() {
+        assert_eq!(zoom_scale(MIN_CAMERA_SCALE, 100.0), MIN_CAMERA_SCALE);
+        assert_eq!(zoom_scale(MAX_CAMERA_SCALE, -100.0), MAX_CAMERA_SCALE);
+        assert!(zoom_scale(1.0, 1.0) < 1.0);
+        assert!(zoom_scale(1.0, -1.0) > 1.0);
+    }
 }
