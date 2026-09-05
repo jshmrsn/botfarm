@@ -1,6 +1,6 @@
 use anyhow::Context;
-use botfarm_server::{AppState, app};
-use std::{net::SocketAddr, path::PathBuf};
+use botfarm_server::{AppState, app, config::ServerConfig};
+use std::net::SocketAddr;
 use tracing::info;
 
 #[tokio::main]
@@ -11,20 +11,20 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "botfarm_server=info,tower_http=info".into()),
         )
         .init();
-    let address: SocketAddr = std::env::var("BOTFARM_BIND")
-        .unwrap_or_else(|_| "127.0.0.1:5001".into())
-        .parse()
-        .context("invalid BOTFARM_BIND")?;
-    let public_dir = std::env::var_os("BOTFARM_PUBLIC_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("client/public"));
+    let config = ServerConfig::from_env()?;
+    let address: SocketAddr = config.bind;
+    let public_dir = config.public_dir.clone();
+    let state = AppState::from_config(config).await?;
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .context("failed to bind server")?;
     info!(%address, assets = %public_dir.display(), "Botfarm Axum server listening");
-    axum::serve(listener, app(AppState::from_env(), public_dir))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app(state, public_dir).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 

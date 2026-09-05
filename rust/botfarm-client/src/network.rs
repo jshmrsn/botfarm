@@ -14,6 +14,11 @@ use tungstenite::{Message, stream::MaybeTlsStream};
 
 #[derive(Debug, Clone)]
 pub enum NetworkEvent {
+    AuthConfig(AuthConfigResponse),
+    LoginCodeRequested,
+    Authenticated(AuthSessionResponse),
+    LoggedOut,
+    AuthRequired,
     Simulations(ListSimulationsResult),
     Created(CreateSimulationResponse),
     Server(ServerMessage),
@@ -64,6 +69,80 @@ impl NetworkClient {
         &self.incoming
     }
 
+    pub fn load_auth_config(&self) {
+        let url = format!("{}/api/auth/config", self.server_url);
+        let sender = self.event_sender.clone();
+        thread::spawn(move || {
+            match reqwest::blocking::get(url)
+                .map_err(|error| RequestFailure::Other(error.to_string()))
+                .and_then(decode_response::<AuthConfigResponse>)
+            {
+                Ok(value) => {
+                    let _ = sender.send(NetworkEvent::AuthConfig(value));
+                }
+                Err(error) => send_failure(&sender, error),
+            }
+        });
+    }
+
+    pub fn request_login_code(&self, email: String) {
+        let url = format!("{}/api/auth/request-code", self.server_url);
+        let sender = self.event_sender.clone();
+        thread::spawn(move || {
+            let result = reqwest::blocking::Client::new()
+                .post(url)
+                .json(&RequestLoginCodeRequest { email })
+                .send()
+                .map_err(|error| RequestFailure::Other(error.to_string()))
+                .and_then(decode_response::<AcceptedResponse>);
+            match result {
+                Ok(_) => {
+                    let _ = sender.send(NetworkEvent::LoginCodeRequested);
+                }
+                Err(error) => send_failure(&sender, error),
+            }
+        });
+    }
+
+    pub fn verify_login_code(&self, email: String, code: String) {
+        let url = format!("{}/api/auth/verify-code", self.server_url);
+        let sender = self.event_sender.clone();
+        thread::spawn(move || {
+            let result = reqwest::blocking::Client::new()
+                .post(url)
+                .json(&VerifyLoginCodeRequest { email, code })
+                .send()
+                .map_err(|error| RequestFailure::Other(error.to_string()))
+                .and_then(decode_response::<AuthSessionResponse>);
+            match result {
+                Ok(session) => {
+                    let _ = sender.send(NetworkEvent::Authenticated(session));
+                }
+                Err(error) => send_failure(&sender, error),
+            }
+        });
+    }
+
+    pub fn logout(&self, user_secret: String) {
+        self.disconnect();
+        let url = format!("{}/api/auth/logout", self.server_url);
+        let sender = self.event_sender.clone();
+        thread::spawn(move || {
+            let result = reqwest::blocking::Client::new()
+                .post(url)
+                .json(&LogoutRequest { user_secret })
+                .send()
+                .map_err(|error| RequestFailure::Other(error.to_string()))
+                .and_then(decode_response::<AcceptedResponse>);
+            match result {
+                Ok(_) | Err(RequestFailure::AuthenticationRequired) => {
+                    let _ = sender.send(NetworkEvent::LoggedOut);
+                }
+                Err(error) => send_failure(&sender, error),
+            }
+        });
+    }
+
     pub fn refresh(&self, user_secret: String) {
         let url = format!("{}/api/list-simulations", self.server_url);
         let sender = self.event_sender.clone();
@@ -76,15 +155,13 @@ impl NetworkClient {
                     admin_request,
                 })
                 .send()
-                .and_then(|v| v.error_for_status())
-                .and_then(|v| v.json::<ListSimulationsResult>());
+                .map_err(|error| RequestFailure::Other(error.to_string()))
+                .and_then(decode_response::<ListSimulationsResult>);
             match result {
                 Ok(value) => {
                     let _ = sender.send(NetworkEvent::Simulations(value));
                 }
-                Err(error) => {
-                    let _ = sender.send(NetworkEvent::Error(error.to_string()));
-                }
+                Err(error) => send_failure(&sender, error),
             }
         });
     }
@@ -103,15 +180,13 @@ impl NetworkClient {
                 .post(url)
                 .json(&request)
                 .send()
-                .and_then(|v| v.error_for_status())
-                .and_then(|v| v.json::<CreateSimulationResponse>());
+                .map_err(|error| RequestFailure::Other(error.to_string()))
+                .and_then(decode_response::<CreateSimulationResponse>);
             match result {
                 Ok(value) => {
                     let _ = sender.send(NetworkEvent::Created(value));
                 }
-                Err(error) => {
-                    let _ = sender.send(NetworkEvent::Error(error.to_string()));
-                }
+                Err(error) => send_failure(&sender, error),
             }
         });
     }
@@ -266,6 +341,39 @@ impl NetworkClient {
             let _ = connection.sender.send(SocketCommand::Send(text));
         }
     }
+}
+
+enum RequestFailure {
+    AuthenticationRequired,
+    Other(String),
+}
+
+fn decode_response<T: serde::de::DeserializeOwned>(
+    response: reqwest::blocking::Response,
+) -> Result<T, RequestFailure> {
+    let status = response.status();
+    let body = response
+        .text()
+        .map_err(|error| RequestFailure::Other(error.to_string()))?;
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(RequestFailure::AuthenticationRequired);
+    }
+    if !status.is_success() {
+        let message = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("request failed with status {status}"));
+        return Err(RequestFailure::Other(message));
+    }
+    serde_json::from_str(&body).map_err(|error| RequestFailure::Other(error.to_string()))
+}
+
+fn send_failure(sender: &Sender<NetworkEvent>, error: RequestFailure) {
+    let event = match error {
+        RequestFailure::AuthenticationRequired => NetworkEvent::AuthRequired,
+        RequestFailure::Other(message) => NetworkEvent::Error(message),
+    };
+    let _ = sender.send(event);
 }
 
 fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>, timeout: Option<Duration>) {

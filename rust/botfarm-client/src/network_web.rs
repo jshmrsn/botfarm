@@ -16,6 +16,11 @@ use web_sys::{
 
 #[derive(Debug, Clone)]
 pub enum NetworkEvent {
+    AuthConfig(AuthConfigResponse),
+    LoginCodeRequested,
+    Authenticated(AuthSessionResponse),
+    LoggedOut,
+    AuthRequired,
     Simulations(ListSimulationsResult),
     Created(CreateSimulationResponse),
     Server(ServerMessage),
@@ -67,6 +72,73 @@ impl NetworkClient {
         &self.incoming
     }
 
+    pub fn load_auth_config(&self) {
+        let url = self.endpoint("/api/auth/config");
+        let sender = self.event_sender.clone();
+        get_json(url, move |result| match result {
+            Ok(value) => match serde_json::from_str::<AuthConfigResponse>(&value) {
+                Ok(value) => {
+                    let _ = sender.send(NetworkEvent::AuthConfig(value));
+                }
+                Err(error) => {
+                    let _ = sender.send(NetworkEvent::Error(error.to_string()));
+                }
+            },
+            Err(error) => send_failure(&sender, error),
+        });
+    }
+
+    pub fn request_login_code(&self, email: String) {
+        let url = self.endpoint("/api/auth/request-code");
+        let sender = self.event_sender.clone();
+        post_json(
+            url,
+            RequestLoginCodeRequest { email },
+            move |result| match result {
+                Ok(_) => {
+                    let _ = sender.send(NetworkEvent::LoginCodeRequested);
+                }
+                Err(error) => send_failure(&sender, error),
+            },
+        );
+    }
+
+    pub fn verify_login_code(&self, email: String, code: String) {
+        let url = self.endpoint("/api/auth/verify-code");
+        let sender = self.event_sender.clone();
+        post_json(
+            url,
+            VerifyLoginCodeRequest { email, code },
+            move |result| match result {
+                Ok(value) => match serde_json::from_str::<AuthSessionResponse>(&value) {
+                    Ok(value) => {
+                        let _ = sender.send(NetworkEvent::Authenticated(value));
+                    }
+                    Err(error) => {
+                        let _ = sender.send(NetworkEvent::Error(error.to_string()));
+                    }
+                },
+                Err(error) => send_failure(&sender, error),
+            },
+        );
+    }
+
+    pub fn logout(&self, user_secret: String) {
+        self.disconnect();
+        let url = self.endpoint("/api/auth/logout");
+        let sender = self.event_sender.clone();
+        post_json(
+            url,
+            LogoutRequest { user_secret },
+            move |result| match result {
+                Ok(_) | Err(RequestFailure::AuthenticationRequired) => {
+                    let _ = sender.send(NetworkEvent::LoggedOut);
+                }
+                Err(error) => send_failure(&sender, error),
+            },
+        );
+    }
+
     pub fn refresh(&self, user_secret: String) {
         let request = ListSimulationsRequest {
             user_secret,
@@ -83,9 +155,7 @@ impl NetworkClient {
                     let _ = sender.send(NetworkEvent::Error(error.to_string()));
                 }
             },
-            Err(error) => {
-                let _ = sender.send(NetworkEvent::Error(error));
-            }
+            Err(error) => send_failure(&sender, error),
         });
     }
 
@@ -107,9 +177,7 @@ impl NetworkClient {
                     let _ = sender.send(NetworkEvent::Error(error.to_string()));
                 }
             },
-            Err(error) => {
-                let _ = sender.send(NetworkEvent::Error(error));
-            }
+            Err(error) => send_failure(&sender, error),
         });
     }
 
@@ -273,50 +341,98 @@ fn close_active_socket() {
     });
 }
 
-fn post_json<T>(url: String, body: T, callback: impl FnOnce(Result<String, String>) + 'static)
-where
+enum RequestFailure {
+    AuthenticationRequired,
+    Other(String),
+}
+
+fn get_json(url: String, callback: impl FnOnce(Result<String, RequestFailure>) + 'static) {
+    fetch_json(url, "GET", None, callback);
+}
+
+fn post_json<T>(
+    url: String,
+    body: T,
+    callback: impl FnOnce(Result<String, RequestFailure>) + 'static,
+) where
     T: serde::Serialize + 'static,
 {
     let body = match serde_json::to_string(&body) {
         Ok(body) => body,
         Err(error) => {
-            callback(Err(error.to_string()));
+            callback(Err(RequestFailure::Other(error.to_string())));
             return;
         }
     };
+    fetch_json(url, "POST", Some(body), callback);
+}
+
+fn fetch_json(
+    url: String,
+    method: &'static str,
+    body: Option<String>,
+    callback: impl FnOnce(Result<String, RequestFailure>) + 'static,
+) {
     spawn_local(async move {
         let result = async {
             let options = RequestInit::new();
-            options.set_method("POST");
-            options.set_body(&JsValue::from_str(&body));
-            let request = Request::new_with_str_and_init(&url, &options).map_err(js_error)?;
-            request
-                .headers()
-                .set("Content-Type", "application/json")
-                .map_err(js_error)?;
-            let window =
-                web_sys::window().ok_or_else(|| "browser window unavailable".to_owned())?;
+            options.set_method(method);
+            if let Some(body) = &body {
+                options.set_body(&JsValue::from_str(body));
+            }
+            let request = Request::new_with_str_and_init(&url, &options)
+                .map_err(|error| RequestFailure::Other(js_error(error)))?;
+            if body.is_some() {
+                request
+                    .headers()
+                    .set("Content-Type", "application/json")
+                    .map_err(|error| RequestFailure::Other(js_error(error)))?;
+            }
+            let window = web_sys::window()
+                .ok_or_else(|| RequestFailure::Other("browser window unavailable".to_owned()))?;
             let response = JsFuture::from(window.fetch_with_request(&request))
                 .await
-                .map_err(js_error)?
+                .map_err(|error| RequestFailure::Other(js_error(error)))?
                 .dyn_into::<Response>()
-                .map_err(js_error)?;
-            if !response.ok() {
-                return Err(format!(
-                    "request failed with status {} {}",
-                    response.status(),
-                    response.status_text()
-                ));
+                .map_err(|error| RequestFailure::Other(js_error(error)))?;
+            let status = response.status();
+            let status_text = response.status_text();
+            let body = JsFuture::from(
+                response
+                    .text()
+                    .map_err(|error| RequestFailure::Other(js_error(error)))?,
+            )
+            .await
+            .map_err(|error| RequestFailure::Other(js_error(error)))?
+            .as_string()
+            .ok_or_else(|| {
+                RequestFailure::Other("server returned a non-text response".to_owned())
+            })?;
+            if status == 401 {
+                return Err(RequestFailure::AuthenticationRequired);
             }
-            JsFuture::from(response.text().map_err(js_error)?)
-                .await
-                .map_err(js_error)?
-                .as_string()
-                .ok_or_else(|| "server returned a non-text response".to_owned())
+            if !(200..300).contains(&status) {
+                let message = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| {
+                        format!("request failed with status {status} {status_text}")
+                    });
+                return Err(RequestFailure::Other(message));
+            }
+            Ok(body)
         }
         .await;
         callback(result);
     });
+}
+
+fn send_failure(sender: &Sender<NetworkEvent>, error: RequestFailure) {
+    let event = match error {
+        RequestFailure::AuthenticationRequired => NetworkEvent::AuthRequired,
+        RequestFailure::Other(message) => NetworkEvent::Error(message),
+    };
+    let _ = sender.send(event);
 }
 
 fn js_error(error: JsValue) -> String {

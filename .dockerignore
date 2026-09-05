@@ -1,0 +1,11 @@
+**
+!Cargo.toml
+!Cargo.lock
+!rust/
+!rust/**
+!client/
+!client/public/
+!client/public/assets/
+!client/public/assets/**
+!scripts/
+!scripts/railway-entrypoint.sh

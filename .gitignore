@@ -67,3 +67,6 @@ __pycache__
 # Rust
 /target
 /replays
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

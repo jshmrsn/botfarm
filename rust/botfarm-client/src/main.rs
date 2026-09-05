@@ -93,6 +93,55 @@ fn asset_path(server_url: &str) -> String {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+const AUTH_STORAGE_KEY: &str = "botfarm.auth-session.v1";
+
+fn stored_auth_session() -> Option<AuthSessionResponse> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let storage = web_sys::window()?.local_storage().ok()??;
+        let value = storage.get_item(AUTH_STORAGE_KEY).ok()??;
+        let session = serde_json::from_str::<AuthSessionResponse>(&value).ok()?;
+        if session.expires_at_unix_time <= unix_time() {
+            let _ = storage.remove_item(AUTH_STORAGE_KEY);
+            return None;
+        }
+        Some(session)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        None
+    }
+}
+
+fn save_auth_session(session: &AuthSessionResponse) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = web_sys::window()
+        .and_then(|window| window.local_storage().ok())
+        .flatten()
+        && let Ok(value) = serde_json::to_string(session)
+    {
+        let _ = storage.set_item(AUTH_STORAGE_KEY, &value);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = session;
+}
+
+fn clear_stored_auth_session() {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = web_sys::window()
+        .and_then(|window| window.local_storage().ok())
+        .flatten()
+    {
+        let _ = storage.remove_item(AUTH_STORAGE_KEY);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn unix_time() -> f64 {
+    js_sys::Date::now() / 1_000.0
+}
+
 fn primary_window() -> Window {
     Window {
         title: "Botfarm".into(),
@@ -112,6 +161,14 @@ fn primary_window() -> Window {
 struct AppModel {
     network: NetworkClient,
     identity: Identity,
+    authentication_required: Option<bool>,
+    has_login_session: bool,
+    authenticated_email: Option<String>,
+    login_email: String,
+    login_code: String,
+    login_code_requested: bool,
+    login_pending: bool,
+    pending_auto_simulation: Option<String>,
     connection_status: String,
     simulations: Vec<SimulationInfo>,
     scenarios: Vec<ScenarioInfo>,
@@ -149,27 +206,35 @@ struct LongMessage {
 
 impl AppModel {
     fn new(network: NetworkClient) -> Self {
-        let identity = Identity {
-            client_id: id("client"),
-            user_id: std::env::var("BOTFARM_USER_ID").unwrap_or_else(|_| "local-player".into()),
-            user_secret: std::env::var("BOTFARM_USER_SECRET")
-                .unwrap_or_else(|_| "local-player-secret".into()),
-        };
-        let auto_simulation = std::env::var("BOTFARM_AUTO_SIMULATION").ok();
-        if let Some(simulation_id) = auto_simulation.clone() {
-            network.connect(
-                simulation_id,
-                identity.client_id.clone(),
-                identity.user_id.clone(),
-                identity.user_secret.clone(),
-            );
-        } else {
-            network.refresh(identity.user_secret.clone());
-        }
+        let stored_session = stored_auth_session();
+        let configured_secret = std::env::var("BOTFARM_USER_SECRET").ok();
+        let identity = stored_session
+            .as_ref()
+            .map(|session| Identity {
+                client_id: id("client"),
+                user_id: session.user_id.clone(),
+                user_secret: session.user_secret.clone(),
+            })
+            .unwrap_or_else(|| Identity {
+                client_id: id("client"),
+                user_id: std::env::var("BOTFARM_USER_ID").unwrap_or_else(|_| "local-player".into()),
+                user_secret: configured_secret
+                    .clone()
+                    .unwrap_or_else(|| "local-player-secret".into()),
+            });
+        network.load_auth_config();
         Self {
             network,
             identity,
-            connection_status: "Finding simulations…".into(),
+            authentication_required: None,
+            has_login_session: stored_session.is_some() || configured_secret.is_some(),
+            authenticated_email: stored_session.map(|session| session.email),
+            login_email: String::new(),
+            login_code: String::new(),
+            login_code_requested: false,
+            login_pending: false,
+            pending_auto_simulation: std::env::var("BOTFARM_AUTO_SIMULATION").ok(),
+            connection_status: "Contacting server…".into(),
             simulations: Vec::new(),
             scenarios: Vec::new(),
             snapshot: None,
@@ -189,8 +254,46 @@ impl AppModel {
             pending_camera_center: None,
             last_error: None,
             last_centered_simulation: None,
-            session_active: auto_simulation.is_some(),
+            session_active: false,
         }
+    }
+
+    fn load_initial_destination(&mut self) {
+        if let Some(simulation_id) = self.pending_auto_simulation.take() {
+            self.connect_to_simulation(simulation_id);
+        } else {
+            self.connection_status = "Finding simulations…".into();
+            self.network.refresh(self.identity.user_secret.clone());
+        }
+    }
+
+    fn apply_auth_session(&mut self, session: AuthSessionResponse) {
+        save_auth_session(&session);
+        self.identity.client_id = id("client");
+        self.identity.user_id = session.user_id;
+        self.identity.user_secret = session.user_secret;
+        self.authenticated_email = Some(session.email);
+        self.has_login_session = true;
+        self.login_code.clear();
+        self.login_code_requested = false;
+        self.login_pending = false;
+        self.last_error = None;
+        self.load_initial_destination();
+    }
+
+    fn clear_login(&mut self) {
+        clear_stored_auth_session();
+        self.network.disconnect();
+        self.clear_simulation_state();
+        self.identity.client_id = id("client");
+        self.identity.user_id = "local-player".into();
+        self.identity.user_secret = "local-player-secret".into();
+        self.authenticated_email = None;
+        self.has_login_session = false;
+        self.login_code.clear();
+        self.login_code_requested = false;
+        self.login_pending = false;
+        self.connection_status = "Sign in to continue".into();
     }
 
     fn simulation_time(&self) -> f64 {
@@ -495,6 +598,30 @@ fn receive_network(mut model: ResMut<AppModel>) {
             continue;
         }
         match event {
+            NetworkEvent::AuthConfig(config) => {
+                model.authentication_required = Some(config.authentication_required);
+                if !config.authentication_required || model.has_login_session {
+                    model.load_initial_destination();
+                } else {
+                    model.connection_status = "Sign in to continue".into();
+                }
+            }
+            NetworkEvent::LoginCodeRequested => {
+                model.login_code_requested = true;
+                model.login_pending = false;
+                model.connection_status = "Check your email for a six-digit code".into();
+            }
+            NetworkEvent::Authenticated(session) => model.apply_auth_session(session),
+            NetworkEvent::LoggedOut => model.clear_login(),
+            NetworkEvent::AuthRequired => {
+                let expired = model.has_login_session;
+                model.authentication_required = Some(true);
+                model.clear_login();
+                if expired {
+                    model.last_error =
+                        Some("Your sign-in session expired. Please sign in again.".into());
+                }
+            }
             NetworkEvent::Simulations(result) => {
                 model.simulations = result.simulations;
                 model.scenarios = result.scenarios;
@@ -513,7 +640,10 @@ fn receive_network(mut model: ResMut<AppModel>) {
                 model.last_error = Some(reason);
                 model.network.refresh(model.identity.user_secret.clone());
             }
-            NetworkEvent::Error(error) => model.last_error = Some(error),
+            NetworkEvent::Error(error) => {
+                model.login_pending = false;
+                model.last_error = Some(error);
+            }
             NetworkEvent::Server(ServerMessage::SimulationSnapshotWebSocketMessage {
                 simulation_data,
             }) => {
@@ -1655,6 +1785,39 @@ fn simulation_picker(ctx: &egui::Context, model: &mut AppModel) {
             ui.heading("Botfarm");
             ui.label("Multiplayer game platform for generative agents");
             ui.add_space(24.0);
+            if let Some(error) = model.last_error.clone() {
+                ui.colored_label(egui::Color32::from_rgb(160, 35, 35), error);
+                if ui.small_button("Dismiss").clicked() {
+                    model.last_error = None;
+                }
+                ui.add_space(8.0);
+            }
+            match model.authentication_required {
+                None => {
+                    ui.spinner();
+                    ui.label(&model.connection_status);
+                    if ui.button("Retry").clicked() {
+                        model.last_error = None;
+                        model.network.load_auth_config();
+                    }
+                    return;
+                }
+                Some(true) if !model.has_login_session => {
+                    login_ui(ui, model);
+                    return;
+                }
+                _ => {}
+            }
+            if let Some(email) = &model.authenticated_email {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Signed in as {email}"));
+                    if ui.small_button("Sign out").clicked() {
+                        model.login_pending = true;
+                        model.network.logout(model.identity.user_secret.clone());
+                    }
+                });
+                ui.add_space(8.0);
+            }
             if ui.button("Refresh simulations").clicked() {
                 model.network.refresh(model.identity.user_secret.clone());
             }
@@ -1692,6 +1855,66 @@ fn simulation_picker(ctx: &egui::Context, model: &mut AppModel) {
             }
         });
     });
+}
+
+fn login_ui(ui: &mut egui::Ui, model: &mut AppModel) {
+    ui.set_max_width(420.0);
+    ui.heading("Sign in");
+    ui.label("Enter your email and we'll send a one-time sign-in code.");
+    ui.add_space(8.0);
+    ui.add_enabled(
+        !model.login_code_requested && !model.login_pending,
+        egui::TextEdit::singleline(&mut model.login_email)
+            .hint_text("you@example.com")
+            .desired_width(320.0),
+    );
+    if model.login_code_requested {
+        ui.add(
+            egui::TextEdit::singleline(&mut model.login_code)
+                .hint_text("Six-digit code")
+                .desired_width(180.0),
+        );
+        ui.label("The code expires in 10 minutes.");
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!model.login_pending, egui::Button::new("Sign in"))
+                .clicked()
+            {
+                model.login_pending = true;
+                model.last_error = None;
+                model.network.verify_login_code(
+                    model.login_email.trim().to_owned(),
+                    model.login_code.trim().to_owned(),
+                );
+            }
+            if ui
+                .add_enabled(!model.login_pending, egui::Button::new("Use another email"))
+                .clicked()
+            {
+                model.login_code.clear();
+                model.login_code_requested = false;
+                model.connection_status = "Sign in to continue".into();
+            }
+        });
+    } else if ui
+        .add_enabled(
+            !model.login_pending && !model.login_email.trim().is_empty(),
+            egui::Button::new("Email me a code"),
+        )
+        .clicked()
+    {
+        model.login_pending = true;
+        model.last_error = None;
+        model
+            .network
+            .request_login_code(model.login_email.trim().to_owned());
+    }
+    if model.login_pending {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Please wait…");
+        });
+    }
 }
 
 fn side_panels(
@@ -2728,6 +2951,10 @@ fn modal_panels(ctx: &egui::Context, model: &mut AppModel) {
                 ui.separator();
                 if ui.button("Exit simulation").clicked() {
                     exit_simulation = true;
+                }
+                if model.has_login_session && ui.button("Sign out").clicked() {
+                    model.login_pending = true;
+                    model.network.logout(model.identity.user_secret.clone());
                 }
             });
         if exit_simulation {

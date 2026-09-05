@@ -15,7 +15,9 @@ repository = "https://github.com/jshmrsn/botfarm"
 
 [workspace.dependencies]
 anyhow = "1.0"
+async-trait = "0.1"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
+base64 = "0.22"
 bevy = { version = "0.18.1", default-features = false, features = [
     "2d",
     "bevy_asset",
@@ -38,10 +40,13 @@ bevy_egui = { version = "0.39.1", default-features = false, features = ["default
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5"
 futures-util = "0.3"
+hex = "0.4"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "migrate", "macros"] }
+subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
@@ -49,6 +54,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 url = "2"
+uuid = { version = "1", features = ["v4"] }
+blake3 = "1.8"
 
 [profile.dev]
 opt-level = 1

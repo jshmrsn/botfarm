@@ -51,6 +51,14 @@ consumers have migrated.
 | --- | --- | --- |
 | `BOTFARM_BIND` | `127.0.0.1:5001` | Axum listen address |
 | `BOTFARM_PUBLIC_DIR` | `client/public` | Static asset root |
+| `BOTFARM_DATABASE_URL` | `sqlite://botfarm.sqlite?mode=rwc` | SQLite login/session database |
+| `BOTFARM_AUTH_REQUIRED` | `false` | Require a valid email-login session for simulation HTTP and WebSocket access |
+| `BOTFARM_AUTH_TOKEN_SECRET` | temporary random key | Stable 32-byte hex key used to digest codes and session tokens; required when auth is enabled |
+| `BOTFARM_TRUST_PROXY_HEADERS` | `false` | Use the first valid `X-Forwarded-For` address for OTP throttling; enable only behind a trusted proxy |
+| `BOTFARM_MAIL_MODE` | `development` | `development` logs login codes; `resend` delivers them by email |
+| `BOTFARM_RESEND_API_URL` | `https://api.resend.com/emails` | Resend email endpoint |
+| `BOTFARM_RESEND_API_KEY` | unset | Resend API key; inject as a secret |
+| `BOTFARM_RESEND_FROM` | unset | Sender on a verified Resend domain |
 | `BOTFARM_ADMIN_SECRET` | unset | Enables admin-secret validation |
 | `BOTFARM_AGENT_SERVER_ENDPOINT` | `http://127.0.0.1:5002` | Simulation server's `/api/sync` agent service |
 | `BOTFARM_SERVER_URL` | `http://127.0.0.1:5001` | Client HTTP/WebSocket origin |
@@ -75,5 +83,6 @@ Outbound messages keep the original top-level `type` discriminator. Components
 and configs use the same discriminator and camel-case fields. Entity changes are
 sent as complete upserts (`EntityCreatedWebSocketMessage`); this was already an
 idempotent path in the original client and makes the migration robust while the
-shared model evolves. The replay endpoint is `GET
-/api/replay/{simulation_id}`.
+shared model evolves. The replay endpoint is `GET /api/replay/{simulation_id}`.
+When authentication is required, replay requests use `Authorization: Bearer
+<user secret>`.

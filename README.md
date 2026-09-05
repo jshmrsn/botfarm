@@ -84,6 +84,7 @@ See [How to Play](docs/how-to-play.md)
 - Replay system with timeline scrubbing support.
 - Playable on both desktop and mobile browsers.
 - A Rust/OpenAI example agent using structured JSON actions, with the earlier Kotlin GPT action/script agents retained for reference.
+- Passwordless email login with rate-limited one-time codes, durable sessions, and Resend delivery for public deployments.
 - Minimal example agent written in Python
 
 ## Project Architecture
@@ -105,7 +106,8 @@ The project is composed of three major components.
     - Game simulation is a Rust domain model driven by deterministic tick systems
     - Game state is represented as a list of entities with components
     - Game state is sent to clients over JSON WebSockets
-    - Written in Rust using Axum, Tokio, and Serde
+    - Written in Rust using Axum, Tokio, Serde, and SQLite
+    - Deployable to Railway with the repository-root Dockerfile and a persistent volume
 * **Agent servers**
     - Agent servers implement the HTTP API defined by the simulation server
     - Agent servers could be written in any tech stack / language
@@ -243,11 +245,7 @@ Along with continuing broad development on the existing functionality, the follo
 
 - Add an index server in front of the simulation servers, and ultimately support an autoscaling fleet of simulation servers.
 
-- Deployment streamlining. Currently, the project has been deployed via AWS Elastic Beanstalk. Initial setup for this deployment currently requires manual work on the AWS console across Elastic Beanstalk, EC2, CloudFront, S3, Certificate Manager, etc..
-
 - Windows/Linux development environment testing. Theoretically should just work, but has not been tested.
-
-- Robust player authentication system. Currently this project using a simplistic admin secret system, and all non-admin connections are essentially anonymous and unauthenticated.
 
 - Support for multiple regions within a simulation, which could be used to implement isolated building interiors and caves
 
