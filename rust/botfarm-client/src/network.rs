@@ -3,7 +3,10 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use serde_json::{Value, json};
 use std::{
     net::TcpStream,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -19,13 +22,24 @@ pub enum NetworkEvent {
     Error(String),
 }
 
+enum SocketCommand {
+    Send(String),
+    Disconnect,
+}
+
+struct SocketConnection {
+    id: u64,
+    sender: Sender<SocketCommand>,
+}
+
 #[derive(Clone)]
 pub struct NetworkClient {
     server_url: String,
     admin_request: Option<AdminRequest>,
     incoming: Receiver<NetworkEvent>,
     event_sender: Sender<NetworkEvent>,
-    socket_sender: Arc<Mutex<Option<Sender<String>>>>,
+    socket_connection: Arc<Mutex<Option<SocketConnection>>>,
+    connection_generation: Arc<AtomicU64>,
 }
 
 impl NetworkClient {
@@ -41,7 +55,8 @@ impl NetworkClient {
             admin_request,
             incoming,
             event_sender,
-            socket_sender: Default::default(),
+            socket_connection: Default::default(),
+            connection_generation: Default::default(),
         }
     }
 
@@ -108,13 +123,23 @@ impl NetworkClient {
         user_id: String,
         user_secret: String,
     ) {
+        let connection_id = self.connection_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(connection) = self
+            .socket_connection
+            .lock()
+            .expect("socket connection mutex poisoned")
+            .take()
+        {
+            let _ = connection.sender.send(SocketCommand::Disconnect);
+        }
         let ws_url = self
             .server_url
             .replacen("http://", "ws://", 1)
             .replacen("https://", "wss://", 1)
             + "/ws";
         let events = self.event_sender.clone();
-        let socket_slot = self.socket_sender.clone();
+        let socket_slot = self.socket_connection.clone();
+        let connection_generation = self.connection_generation.clone();
         thread::spawn(move || {
             let (mut socket, _) = match tungstenite::connect(&ws_url) {
                 Ok(value) => value,
@@ -123,6 +148,10 @@ impl NetworkClient {
                     return;
                 }
             };
+            if connection_generation.load(Ordering::SeqCst) != connection_id {
+                let _ = socket.close(None);
+                return;
+            }
             set_read_timeout(socket.get_mut(), Some(Duration::from_millis(25)));
             let connection = ConnectionRequest {
                 simulation_id,
@@ -136,13 +165,33 @@ impl NetworkClient {
                 return;
             }
             let (outgoing, outgoing_receiver) = unbounded();
-            *socket_slot.lock().expect("socket sender mutex poisoned") = Some(outgoing);
+            let mut slot = socket_slot
+                .lock()
+                .expect("socket connection mutex poisoned");
+            if connection_generation.load(Ordering::SeqCst) != connection_id {
+                drop(slot);
+                let _ = socket.close(None);
+                return;
+            }
+            *slot = Some(SocketConnection {
+                id: connection_id,
+                sender: outgoing,
+            });
+            drop(slot);
             let _ = events.send(NetworkEvent::Connected);
-            loop {
-                while let Ok(text) = outgoing_receiver.try_recv() {
-                    if let Err(error) = socket.send(Message::Text(text.into())) {
-                        let _ = events.send(NetworkEvent::Disconnected(error.to_string()));
-                        return;
+            'connection: loop {
+                while let Ok(command) = outgoing_receiver.try_recv() {
+                    match command {
+                        SocketCommand::Send(text) => {
+                            if let Err(error) = socket.send(Message::Text(text.into())) {
+                                let _ = events.send(NetworkEvent::Disconnected(error.to_string()));
+                                break 'connection;
+                            }
+                        }
+                        SocketCommand::Disconnect => {
+                            let _ = socket.close(None);
+                            break 'connection;
+                        }
                     }
                 }
                 match socket.read() {
@@ -177,8 +226,28 @@ impl NetworkClient {
                     _ => {}
                 }
             }
-            *socket_slot.lock().expect("socket sender mutex poisoned") = None;
+            let mut slot = socket_slot
+                .lock()
+                .expect("socket connection mutex poisoned");
+            if slot
+                .as_ref()
+                .is_some_and(|connection| connection.id == connection_id)
+            {
+                *slot = None;
+            }
         });
+    }
+
+    pub fn disconnect(&self) {
+        self.connection_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(connection) = self
+            .socket_connection
+            .lock()
+            .expect("socket connection mutex poisoned")
+            .take()
+        {
+            let _ = connection.sender.send(SocketCommand::Disconnect);
+        }
     }
 
     pub fn send(&self, message_type: &str, data: Value) {
@@ -188,13 +257,13 @@ impl NetworkClient {
             admin_request: self.admin_request.clone(),
         };
         if let Ok(text) = serde_json::to_string(&message)
-            && let Some(sender) = self
-                .socket_sender
+            && let Some(connection) = self
+                .socket_connection
                 .lock()
-                .expect("socket sender mutex poisoned")
+                .expect("socket connection mutex poisoned")
                 .as_ref()
         {
-            let _ = sender.send(text);
+            let _ = connection.sender.send(SocketCommand::Send(text));
         }
     }
 }
@@ -202,5 +271,32 @@ impl NetworkClient {
 fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>, timeout: Option<Duration>) {
     if let MaybeTlsStream::Plain(stream) = stream {
         let _ = stream.set_read_timeout(timeout);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_invalidates_and_closes_the_active_connection() {
+        let client = NetworkClient::new("http://127.0.0.1:5001".into());
+        let (sender, receiver) = unbounded();
+        *client
+            .socket_connection
+            .lock()
+            .expect("socket connection mutex poisoned") = Some(SocketConnection { id: 1, sender });
+
+        client.disconnect();
+
+        assert!(matches!(receiver.try_recv(), Ok(SocketCommand::Disconnect)));
+        assert!(
+            client
+                .socket_connection
+                .lock()
+                .expect("socket connection mutex poisoned")
+                .is_none()
+        );
+        assert_eq!(client.connection_generation.load(Ordering::SeqCst), 1);
     }
 }

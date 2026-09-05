@@ -33,7 +33,7 @@ fn main() {
                 })
                 .set(WindowPlugin {
                     primary_window: Some(Window {
-                        title: "Botfarm — Rust/Bevy".into(),
+                        title: "Botfarm".into(),
                         resolution: (1280, 800).into(),
                         resizable: true,
                         ..default()
@@ -88,6 +88,7 @@ struct AppModel {
     pending_camera_center: Option<protocol::Vec2>,
     last_error: Option<String>,
     last_centered_simulation: Option<String>,
+    session_active: bool,
 }
 
 #[derive(Clone)]
@@ -111,7 +112,8 @@ impl AppModel {
             user_secret: std::env::var("BOTFARM_USER_SECRET")
                 .unwrap_or_else(|_| "local-player-secret".into()),
         };
-        if let Ok(simulation_id) = std::env::var("BOTFARM_AUTO_SIMULATION") {
+        let auto_simulation = std::env::var("BOTFARM_AUTO_SIMULATION").ok();
+        if let Some(simulation_id) = auto_simulation.clone() {
             network.connect(
                 simulation_id,
                 identity.client_id.clone(),
@@ -144,6 +146,7 @@ impl AppModel {
             pending_camera_center: None,
             last_error: None,
             last_centered_simulation: None,
+            session_active: auto_simulation.is_some(),
         }
     }
 
@@ -225,6 +228,45 @@ impl AppModel {
                 _ => None,
             })
             .sum()
+    }
+
+    fn connect_to_simulation(&mut self, simulation_id: String) {
+        self.session_active = true;
+        self.last_error = None;
+        self.connection_status = format!("Connecting to {simulation_id}…");
+        self.network.connect(
+            simulation_id,
+            self.identity.client_id.clone(),
+            self.identity.user_id.clone(),
+            self.identity.user_secret.clone(),
+        );
+    }
+
+    fn clear_simulation_state(&mut self) {
+        self.deleted_entities.extend(self.entities.keys().cloned());
+        self.snapshot = None;
+        self.entities.clear();
+        self.dirty_entities.clear();
+        self.selected_entity = None;
+        self.inspector_debug = false;
+        self.show_activity = true;
+        self.show_inventory = false;
+        self.show_crafting = false;
+        self.show_menu = false;
+        self.chat.clear();
+        self.viewing_long_message = None;
+        self.pending_camera_center = None;
+        self.last_centered_simulation = None;
+        self.session_active = false;
+    }
+
+    fn return_to_main_menu(&mut self) {
+        self.network.disconnect();
+        self.clear_simulation_state();
+        self.identity.client_id = id("client");
+        self.connection_status = "Finding simulations…".into();
+        self.last_error = None;
+        self.network.refresh(self.identity.user_secret.clone());
     }
 }
 
@@ -401,6 +443,14 @@ fn capture_qa_screenshot(
 fn receive_network(mut model: ResMut<AppModel>) {
     let events: Vec<_> = model.network.events().try_iter().collect();
     for event in events {
+        if !model.session_active
+            && matches!(
+                &event,
+                NetworkEvent::Connected | NetworkEvent::Disconnected(_) | NetworkEvent::Server(_)
+            )
+        {
+            continue;
+        }
         match event {
             NetworkEvent::Simulations(result) => {
                 model.simulations = result.simulations;
@@ -409,20 +459,16 @@ fn receive_network(mut model: ResMut<AppModel>) {
             }
             NetworkEvent::Created(response) => {
                 let id = response.simulation_info.simulation_id;
-                model.connection_status = format!("Connecting to {id}…");
-                model.network.connect(
-                    id,
-                    model.identity.client_id.clone(),
-                    model.identity.user_id.clone(),
-                    model.identity.user_secret.clone(),
-                );
+                model.connect_to_simulation(id);
             }
             NetworkEvent::Connected => {
                 model.connection_status = "Connected; waiting for world…".into()
             }
             NetworkEvent::Disconnected(reason) => {
+                model.clear_simulation_state();
                 model.connection_status = "Disconnected".into();
                 model.last_error = Some(reason);
+                model.network.refresh(model.identity.user_secret.clone());
             }
             NetworkEvent::Error(error) => model.last_error = Some(error),
             NetworkEvent::Server(ServerMessage::SimulationSnapshotWebSocketMessage {
@@ -1584,12 +1630,7 @@ fn simulation_picker(ctx: &egui::Context, model: &mut AppModel) {
                     ))
                     .clicked()
                 {
-                    model.network.connect(
-                        simulation.simulation_id,
-                        model.identity.client_id.clone(),
-                        model.identity.user_id.clone(),
-                        model.identity.user_secret.clone(),
-                    );
+                    model.connect_to_simulation(simulation.simulation_id);
                 }
             }
             ui.add_space(18.0);
@@ -2624,6 +2665,7 @@ fn modal_panels(ctx: &egui::Context, model: &mut AppModel) {
             });
     }
     if model.show_menu {
+        let mut exit_simulation = false;
         egui::Window::new("Botfarm")
             .collapsible(false)
             .resizable(false)
@@ -2631,7 +2673,6 @@ fn modal_panels(ctx: &egui::Context, model: &mut AppModel) {
             .open(&mut model.show_menu)
             .show(ctx, |ui| {
                 ui.heading(&model.connection_status);
-                ui.label("Rust client · Bevy + egui");
                 if ui.button("Open activity").clicked() {
                     model.show_activity = true;
                 }
@@ -2641,7 +2682,14 @@ fn modal_panels(ctx: &egui::Context, model: &mut AppModel) {
                 if ui.button("How to play").clicked() {
                     model.show_help = true;
                 }
+                ui.separator();
+                if ui.button("Exit simulation").clicked() {
+                    exit_simulation = true;
+                }
             });
+        if exit_simulation {
+            model.return_to_main_menu();
+        }
     }
 }
 
