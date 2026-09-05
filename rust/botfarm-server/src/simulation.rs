@@ -39,6 +39,7 @@ pub struct Simulation {
     pending_interactions: Vec<PendingInteraction>,
     agent_sync_in_flight: HashSet<EntityId>,
     agent_last_activity_index: HashMap<EntityId, usize>,
+    agent_debug_info: HashMap<EntityId, BTreeMap<String, String>>,
     next_entity_number: u64,
 }
 
@@ -66,6 +67,7 @@ impl Simulation {
             pending_interactions: Vec::new(),
             agent_sync_in_flight: HashSet::new(),
             agent_last_activity_index: HashMap::new(),
+            agent_debug_info: HashMap::new(),
             next_entity_number: 0,
         };
         simulation.spawn_initial_world();
@@ -216,6 +218,7 @@ impl Simulation {
                     self.destroy_entity(&id);
                 }
             }
+            "ReRollRequest" => self.reroll(&user_id, None, None, None)?,
             "MoveToPointRequest" => {
                 let point: Vec2 = serde_json::from_value(
                     message
@@ -957,28 +960,33 @@ impl Simulation {
         skin_color: Option<&str>,
         hair_color: Option<&str>,
     ) -> Result<(), String> {
-        let body_type = body_type.unwrap_or("female");
-        if !["male", "female"].contains(&body_type) {
+        let mut rng = rand::rng();
+        let body_type = body_type
+            .map(str::to_owned)
+            .unwrap_or_else(|| ["male", "female"][rng.random_range(0..2)].to_owned());
+        if !["male", "female"].contains(&body_type.as_str()) {
             return Err("gender must be male or female".into());
         }
-        let skin_color = skin_color.unwrap_or("bronze");
-        if !["light", "amber", "olive", "bronze", "brown", "black"].contains(&skin_color) {
+        let skin_colors = ["light", "amber", "olive", "bronze", "brown", "black"];
+        let skin_color = skin_color
+            .map(str::to_owned)
+            .unwrap_or_else(|| skin_colors[rng.random_range(0..skin_colors.len())].to_owned());
+        if !skin_colors.contains(&skin_color.as_str()) {
             return Err("invalid skin color".into());
         }
-        let hair_color = hair_color.unwrap_or(if body_type == "female" {
-            "rose"
-        } else {
-            "black"
-        });
-        if !["blonde", "ash", "sandy", "black", "gray", "white", "rose"].contains(&hair_color) {
+        let hair_colors = ["blonde", "ash", "sandy", "black", "gray", "white", "rose"];
+        let hair_color = hair_color
+            .map(str::to_owned)
+            .unwrap_or_else(|| hair_colors[rng.random_range(0..hair_colors.len())].to_owned());
+        if !hair_colors.contains(&hair_color.as_str()) {
             return Err("invalid hair color".into());
         }
         let id = self.player_id(user_id).ok_or("no controlled character")?;
         let entity = self.entities.get_mut(&id).unwrap();
         let character = component_character_data_mut(entity).ok_or("entity is not a character")?;
         character.body_selections = CharacterBodySelections {
-            skin_color: skin_color.into(),
-            body_type: body_type.into(),
+            skin_color,
+            body_type: body_type.clone(),
             head: Some(
                 if body_type == "female" {
                     "heads_human_female"
@@ -997,7 +1005,7 @@ impl Simulation {
                     "hair_spiked"
                 }
                 .into(),
-                variant: hair_color.into(),
+                variant: hair_color,
             }),
             eyes: Some(CompositeAnimationSelection {
                 key: "eyes".into(),
@@ -1493,6 +1501,9 @@ impl Simulation {
 
     fn destroy_entity(&mut self, id: &str) {
         if self.entities.remove(id).is_some() {
+            self.agent_debug_info.remove(id);
+            self.agent_sync_in_flight.remove(id);
+            self.agent_last_activity_index.remove(id);
             self.broadcast(ServerMessage::EntityDestroyedWebSocketMessage {
                 entity_id: id.into(),
                 simulation_time: self.simulation_time,
@@ -1527,6 +1538,39 @@ impl Simulation {
             observed_by_entity_ids: None,
             extra: BTreeMap::new(),
         };
+        self.push_activity_entry(entry);
+    }
+
+    fn add_agent_debug_activity(
+        &mut self,
+        source: &str,
+        title: String,
+        message: Option<String>,
+        long_message: Option<String>,
+    ) {
+        let source_location = self
+            .entities
+            .get(source)
+            .and_then(|entity| entity.position(self.simulation_time));
+        self.push_activity_entry(ActivityStreamEntry {
+            time: self.simulation_time,
+            title: Some(title),
+            message,
+            long_message,
+            should_report_to_ai: false,
+            action_type: None,
+            action_result_type: None,
+            source_entity_id: Some(source.to_owned()),
+            source_location,
+            target_entity_id: None,
+            target_item_config_key: None,
+            only_show_for_perspective_entity: true,
+            observed_by_entity_ids: None,
+            extra: BTreeMap::new(),
+        });
+    }
+
+    fn push_activity_entry(&mut self, entry: ActivityStreamEntry) {
         let (entity, removed_oldest) = {
             let entity = self.entities.get_mut("activity-stream").unwrap();
             let mut removed_oldest = false;
@@ -1859,6 +1903,38 @@ impl Simulation {
     }
 
     fn record_agent_output_metadata(&mut self, agent_id: &str, output: &Value) {
+        if let Some(debug_info) = output.get("debugInfoByKey").and_then(Value::as_object) {
+            let stored = self
+                .agent_debug_info
+                .entry(agent_id.to_owned())
+                .or_default();
+            for (key, value) in debug_info {
+                stored.insert(key.clone(), debug_value_text(value));
+            }
+        }
+        let formatted_debug = self
+            .agent_debug_info
+            .get(agent_id)
+            .map(format_agent_debug_info)
+            .unwrap_or_default();
+        let action_timeline = output
+            .get("actions")
+            .and_then(Value::as_array)
+            .filter(|actions| !actions.is_empty())
+            .map(|actions| {
+                actions
+                    .iter()
+                    .map(|action| {
+                        format!(
+                            "{}\n(done)",
+                            serde_json::to_string_pretty(action)
+                                .unwrap_or_else(|_| action.to_string())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            });
+        let script = output.get("scriptToRun");
         let Some(agent) = self.entities.get_mut(agent_id).and_then(|entity| {
             entity
                 .components
@@ -1870,36 +1946,100 @@ impl Simulation {
         }) else {
             return;
         };
-        agent.current_action_timeline = Some(output.to_string());
-        let Some(usages) = output.get("promptUsages").and_then(Value::as_array) else {
-            return;
-        };
-        for prompt_usage in usages {
-            let usage = prompt_usage.get("usage").unwrap_or(&Value::Null);
-            let pricing = prompt_usage
-                .get("modelUsagePricing")
-                .unwrap_or(&Value::Null);
-            let input = usage
-                .get("promptTokens")
+        agent.agent_remote_debug_info = formatted_debug;
+        agent.current_action_timeline = action_timeline;
+        if let Some(script) = script {
+            agent.executing_script_id = script
+                .get("scriptId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            agent.executing_script = script
+                .get("script")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        if let Some(usages) = output.get("promptUsages").and_then(Value::as_array) {
+            for prompt_usage in usages {
+                let usage = prompt_usage.get("usage").unwrap_or(&Value::Null);
+                let pricing = prompt_usage
+                    .get("modelUsagePricing")
+                    .unwrap_or(&Value::Null);
+                let input = usage
+                    .get("promptTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let output = usage
+                    .get("completionTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let input_price = pricing
+                    .get("costPer1kInput")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let output_price = pricing
+                    .get("costPer1kOutput")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                agent.total_input_tokens = agent.total_input_tokens.saturating_add(input);
+                agent.total_output_tokens = agent.total_output_tokens.saturating_add(output);
+                agent.total_prompts = agent.total_prompts.saturating_add(1);
+                agent.cost_dollars +=
+                    input as f64 / 1_000.0 * input_price + output as f64 / 1_000.0 * output_price;
+            }
+        }
+        if let Some(prompt) = output.get("startedRunningPrompt") {
+            let description = prompt
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("Agent prompt");
+            let prompt_id = prompt
+                .get("promptId")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let input_tokens = prompt
+                .get("inputTokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let output = usage
+            self.add_agent_debug_activity(
+                agent_id,
+                format!("Running prompt: {description} ({prompt_id})"),
+                Some(format!("Input Tokens: {input_tokens}")),
+                prompt
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        if let Some(result) = output.get("promptResult") {
+            let description = result
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("Agent prompt");
+            let prompt_id = result
+                .get("promptId")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let output_tokens = result
                 .get("completionTokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let input_price = pricing
-                .get("costPer1kInput")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let output_price = pricing
-                .get("costPer1kOutput")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            agent.total_input_tokens = agent.total_input_tokens.saturating_add(input);
-            agent.total_output_tokens = agent.total_output_tokens.saturating_add(output);
-            agent.total_prompts = agent.total_prompts.saturating_add(1);
-            agent.cost_dollars +=
-                input as f64 / 1_000.0 * input_price + output as f64 / 1_000.0 * output_price;
+            self.add_agent_debug_activity(
+                agent_id,
+                format!("Prompt result: {description} ({prompt_id})"),
+                Some(format!("Output Tokens: {output_tokens}")),
+                result
+                    .get("response")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        if let Some(error) = output.get("error").and_then(Value::as_str) {
+            self.add_agent_debug_activity(
+                agent_id,
+                "Agent error".into(),
+                None,
+                Some(error.to_owned()),
+            );
         }
     }
 
@@ -2004,9 +2144,26 @@ impl Simulation {
     pub fn agent_sync_error(&mut self, agent_id: &str, error: &str) {
         self.agent_sync_in_flight.remove(agent_id);
         self.update_agent_status(agent_id, "Error", Some(error));
+        self.add_agent_debug_activity(
+            agent_id,
+            "Agent connection error".into(),
+            None,
+            Some(error.to_owned()),
+        );
     }
 
     fn update_agent_status(&mut self, id: &str, status: &str, error: Option<&str>) {
+        if let Some(error) = error {
+            self.agent_debug_info
+                .entry(id.to_owned())
+                .or_default()
+                .insert("Error".into(), error.into());
+        }
+        let formatted_debug = self
+            .agent_debug_info
+            .get(id)
+            .map(format_agent_debug_info)
+            .unwrap_or_default();
         let Some(entity) = self.entities.get_mut(id) else {
             return;
         };
@@ -2023,9 +2180,7 @@ impl Simulation {
                 );
                 agent.last_agent_response_unix_time =
                     Some(chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
-                if let Some(error) = error {
-                    agent.agent_remote_debug_info = error.into();
-                }
+                agent.agent_remote_debug_info = formatted_debug.clone();
                 agent.total_remote_agent_requests += 1;
             }
         }
@@ -2035,6 +2190,20 @@ impl Simulation {
             simulation_time: self.simulation_time,
         });
     }
+}
+
+fn debug_value_text(value: &Value) -> String {
+    value.as_str().map(str::to_owned).unwrap_or_else(|| {
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+    })
+}
+
+fn format_agent_debug_info(entries: &BTreeMap<String, String>) -> String {
+    entries
+        .iter()
+        .map(|(key, value)| format!("# ====== {key} ======\n{value}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn wrap_entity_info(info: Value, id: &str) -> Value {
@@ -2338,6 +2507,22 @@ mod tests {
             json!({
                 "outputs": [{
                     "agentStatus": "Running",
+                    "debugInfoByKey": {
+                        "Model": "test-model",
+                        "Planner": "Gather nearby resources"
+                    },
+                    "startedRunningPrompt": {
+                        "prompt": "Inspect the world and choose an action.",
+                        "promptId": "prompt-1",
+                        "description": "Agent logic",
+                        "inputTokens": 100
+                    },
+                    "promptResult": {
+                        "response": "I will greet the player.",
+                        "promptId": "prompt-1",
+                        "description": "Agent logic",
+                        "completionTokens": 20
+                    },
                     "actions": [{ "actionUniqueId": "a1", "speak": "Hello from Rust" }],
                     "promptUsages": [{
                         "usage": {
@@ -2388,6 +2573,65 @@ mod tests {
         assert_eq!(agent_state.total_output_tokens, 20);
         assert_eq!(agent_state.total_prompts, 1);
         assert!((agent_state.cost_dollars - 0.00014).abs() < f64::EPSILON);
+        assert!(agent_state.agent_remote_debug_info.contains("test-model"));
+        assert!(agent_state.agent_remote_debug_info.contains("Planner"));
+        assert!(
+            agent_state
+                .current_action_timeline
+                .as_deref()
+                .is_some_and(|timeline| timeline.contains("Hello from Rust"))
+        );
+        let debug_entries = sim.activity_stream().unwrap();
+        assert!(debug_entries.activity_stream.iter().any(|entry| {
+            entry.only_show_for_perspective_entity
+                && entry
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| title.starts_with("Running prompt:"))
+                && entry.long_message.as_deref() == Some("Inspect the world and choose an action.")
+        }));
+        assert!(debug_entries.activity_stream.iter().any(|entry| {
+            entry.only_show_for_perspective_entity
+                && entry
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| title.starts_with("Prompt result:"))
+                && entry.long_message.as_deref() == Some("I will greet the player.")
+        }));
+    }
+
+    #[test]
+    fn inspector_player_controls_reroll_and_despawn() {
+        let mut sim = simulation();
+        sim.connect(ConnectionRequest {
+            simulation_id: "test".into(),
+            client_id: "c".into(),
+            user_id: "u".into(),
+            user_secret: "secret".into(),
+        });
+        sim.handle_message(
+            "c",
+            ClientMessage {
+                message_type: "ReRollRequest".into(),
+                data: json!({}),
+                admin_request: None,
+            },
+        )
+        .unwrap();
+        let player_id = sim.player_id("u").unwrap();
+        let character = component_character_data(sim.entities.get(&player_id).unwrap()).unwrap();
+        assert!(["male", "female"].contains(&character.body_selections.body_type.as_str()));
+
+        sim.handle_message(
+            "c",
+            ClientMessage {
+                message_type: "DespawnRequest".into(),
+                data: json!({}),
+                admin_request: None,
+            },
+        )
+        .unwrap();
+        assert!(sim.player_id("u").is_none());
     }
 
     #[test]

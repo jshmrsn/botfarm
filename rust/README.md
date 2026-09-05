@@ -43,6 +43,9 @@ consumers have migrated.
 | `BOTFARM_AGENT_SERVER_ENDPOINT` | `http://127.0.0.1:5002` | Simulation server's `/api/sync` agent service |
 | `BOTFARM_SERVER_URL` | `http://127.0.0.1:5001` | Client HTTP/WebSocket origin |
 | `BOTFARM_AUTO_SIMULATION` | unset | Connect the desktop client directly to a simulation id (useful for local QA) |
+| `BOTFARM_AUTO_INSPECT` | unset | Open the entity inspector for an entity id or character name after connecting (local QA) |
+| `BOTFARM_INSPECTOR_DEBUG` | unset | Start the entity inspector with telemetry and raw component data expanded (`1`/`true`) |
+| `BOTFARM_SCREENSHOT_PATH` | unset | Capture the primary game window to this path after three seconds (local visual QA) |
 | `BOTFARM_USER_ID` | `local-player` | Stable local player identity used by the desktop client |
 | `BOTFARM_USER_SECRET` | `local-player-secret` | Local player secret; override when testing multiple identities |
 | `BOTFARM_AGENT_BIND` | `127.0.0.1:5002` | Rust agent listen address |

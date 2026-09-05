@@ -3,6 +3,7 @@ mod network;
 use bevy::{
     asset::AssetPlugin,
     prelude::*,
+    render::view::screenshot::{Screenshot, save_to_disk},
     sprite::{Anchor, SpriteImageMode},
     window::PrimaryWindow,
 };
@@ -57,6 +58,7 @@ fn main() {
                 camera_controls
                     .run_if(not(egui_wants_any_pointer_input))
                     .run_if(not(egui_wants_any_keyboard_input)),
+                capture_qa_screenshot,
             ),
         )
         .add_systems(EguiPrimaryContextPass, ui)
@@ -78,9 +80,12 @@ struct AppModel {
     show_activity: bool,
     show_inventory: bool,
     show_crafting: bool,
+    inspector_debug: bool,
     show_help: bool,
     show_menu: bool,
     chat: String,
+    viewing_long_message: Option<LongMessage>,
+    pending_camera_center: Option<protocol::Vec2>,
     last_error: Option<String>,
     last_centered_simulation: Option<String>,
 }
@@ -90,6 +95,12 @@ struct Identity {
     client_id: String,
     user_id: String,
     user_secret: String,
+}
+
+#[derive(Clone)]
+struct LongMessage {
+    title: String,
+    message: String,
 }
 
 impl AppModel {
@@ -124,9 +135,13 @@ impl AppModel {
             show_activity: true,
             show_inventory: false,
             show_crafting: false,
+            inspector_debug: std::env::var("BOTFARM_INSPECTOR_DEBUG")
+                .is_ok_and(|value| value != "0" && !value.eq_ignore_ascii_case("false")),
             show_help: false,
             show_menu: false,
             chat: String::new(),
+            viewing_long_message: None,
+            pending_camera_center: None,
             last_error: None,
             last_centered_simulation: None,
         }
@@ -220,6 +235,12 @@ struct NetworkEntity {
 
 #[derive(Component)]
 struct WorldCamera;
+
+#[derive(Resource)]
+struct QaScreenshot {
+    path: String,
+    timer: Timer,
+}
 
 const POINTER_DRAG_THRESHOLD: f32 = 6.0;
 const MIN_CAMERA_SCALE: f32 = 0.35;
@@ -355,6 +376,26 @@ fn setup(
         ));
     }
     commands.insert_resource(visuals);
+    if let Ok(path) = std::env::var("BOTFARM_SCREENSHOT_PATH") {
+        commands.insert_resource(QaScreenshot {
+            path,
+            timer: Timer::from_seconds(3.0, TimerMode::Once),
+        });
+    }
+}
+
+fn capture_qa_screenshot(
+    mut commands: Commands,
+    time: Res<Time>,
+    request: Option<ResMut<QaScreenshot>>,
+) {
+    let Some(mut request) = request else { return };
+    if request.timer.tick(time.delta()).just_finished() {
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(request.path.clone()));
+        commands.remove_resource::<QaScreenshot>();
+    }
 }
 
 fn receive_network(mut model: ResMut<AppModel>) {
@@ -394,6 +435,20 @@ fn receive_network(mut model: ResMut<AppModel>) {
                     .iter()
                     .map(|v| (v.entity_id.clone(), v.clone()))
                     .collect();
+                if model.selected_entity.is_none()
+                    && let Ok(selector) = std::env::var("BOTFARM_AUTO_INSPECT")
+                {
+                    model.selected_entity = model
+                        .entities
+                        .values()
+                        .find(|entity| {
+                            entity.entity_id == selector
+                                || component_character(entity).is_some_and(|character| {
+                                    character.name.eq_ignore_ascii_case(&selector)
+                                })
+                        })
+                        .map(|entity| entity.entity_id.clone());
+                }
                 let new_ids: Vec<_> = model.entities.keys().cloned().collect();
                 model.dirty_entities.extend(new_ids);
                 model.connection_status = format!("Connected to {}", simulation_data.simulation_id);
@@ -481,7 +536,12 @@ fn animate_world(
         .filter(|entity| component_character(entity).is_some())
         .filter_map(|entity| entity.position(simulation_time))
         .collect::<Vec<_>>();
-    if let Some(snapshot) = &model.snapshot
+    if let Some(position) = model.pending_camera_center.take()
+        && let Ok(mut transform) = camera.single_mut()
+    {
+        transform.translation.x = position.x;
+        transform.translation.y = -position.y;
+    } else if let Some(snapshot) = &model.snapshot
         && model.last_centered_simulation.as_ref() != Some(&snapshot.simulation_id)
         && let Some(position) = perspective_position
         && let Ok(mut transform) = camera.single_mut()
@@ -1215,7 +1275,7 @@ fn game_input(
         return;
     };
     let point = protocol::Vec2::new(world.x, -world.y);
-    let nearest = model
+    let mut nearby = model
         .entities
         .values()
         .filter_map(|entity| {
@@ -1224,9 +1284,20 @@ fn game_input(
                 .map(|position| (entity.entity_id.clone(), position.distance(point)))
         })
         .filter(|(_, distance)| *distance < 105.0)
-        .min_by(|a, b| a.1.total_cmp(&b.1));
+        .collect::<Vec<_>>();
+    nearby.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+    });
     if select_released {
-        model.selected_entity = nearest.map(|(id, _)| id);
+        let selected_index = model
+            .selected_entity
+            .as_ref()
+            .and_then(|selected| nearby.iter().position(|(id, _)| id == selected));
+        model.selected_entity = match selected_index {
+            Some(index) => nearby.get(index + 1).map(|(id, _)| id.clone()),
+            None => nearby.first().map(|(id, _)| id.clone()),
+        };
     } else if model.active_controlled_entity().is_some() {
         model
             .network
@@ -1235,6 +1306,10 @@ fn game_input(
 }
 
 fn action_keyboard_input(keys: Res<ButtonInput<KeyCode>>, mut model: ResMut<AppModel>) {
+    if keys.just_pressed(KeyCode::Escape) && model.selected_entity.take().is_some() {
+        model.inspector_debug = false;
+        return;
+    }
     if keys.just_pressed(KeyCode::Space)
         && let Some(action) = auto_action(&model)
     {
@@ -1305,8 +1380,10 @@ fn ui(
     }
     top_hud(ctx, &mut model, &ui_textures);
     side_panels(ctx, &mut model, &ui_textures);
+    inspection_panel(ctx, &mut model, &ui_textures);
     bottom_bar(ctx, &mut model, &ui_textures);
     modal_panels(ctx, &mut model);
+    long_message_panel(ctx, &mut model);
     if let Some(error) = model.last_error.clone() {
         egui::Window::new("Message")
             .collapsible(false)
@@ -1630,6 +1707,317 @@ fn side_panels(
     }
 }
 
+fn inspection_panel(
+    ctx: &egui::Context,
+    model: &mut AppModel,
+    textures: &HashMap<String, egui::TextureId>,
+) {
+    let Some(selected_id) = model.selected_entity.clone() else {
+        return;
+    };
+    let Some(entity) = model.entities.get(&selected_id).cloned() else {
+        model.selected_entity = None;
+        return;
+    };
+    let screen = ctx.content_rect();
+    let width = if model.inspector_debug {
+        (screen.width() * 0.48).clamp(400.0, 700.0)
+    } else {
+        400.0_f32.min(screen.width() - 20.0)
+    };
+    let max_height = (screen.height() - 250.0).clamp(220.0, 620.0);
+    egui::Area::new("entity-inspector".into())
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -185.0])
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            glass_frame(225).show(ui, |ui| {
+                ui.set_width(width);
+                inspection_header(ui, model, &entity, textures);
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("entity-inspector-scroll")
+                    .max_height(max_height)
+                    .show(ui, |ui| {
+                        inspection_summary(ui, model, &entity);
+                        if model.inspector_debug {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            inspection_debug(ui, model, &entity, textures);
+                        }
+                    });
+            });
+        });
+}
+
+fn inspection_header(
+    ui: &mut egui::Ui,
+    model: &mut AppModel,
+    entity: &EntityData,
+    textures: &HashMap<String, egui::TextureId>,
+) {
+    ui.horizontal(|ui| {
+        if let Some(character) = component_character(entity) {
+            profile_icon(ui, character, textures, 42.0);
+            ui.heading(&character.name);
+            if let Some(agent) = component_agent(entity) {
+                let status = agent.agent_status.as_deref().unwrap_or("Unknown");
+                ui.colored_label(agent_status_color(status), status);
+            }
+        } else if let Some(item) = component_item(entity) {
+            if let Some(config) = model.item_config(&item.item_config_key) {
+                item_icon(ui, config, textures, 42.0);
+                ui.heading(&config.name);
+            } else {
+                ui.heading(&item.item_config_key);
+            }
+        } else {
+            ui.heading("Entity");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("×").on_hover_text("Close inspector").clicked() {
+                model.selected_entity = None;
+                model.inspector_debug = false;
+            }
+            if ui
+                .selectable_label(model.inspector_debug, "Debug")
+                .on_hover_text("Agent telemetry, inventory, and raw component data")
+                .clicked()
+            {
+                model.inspector_debug = !model.inspector_debug;
+            }
+        });
+    });
+}
+
+fn inspection_summary(ui: &mut egui::Ui, model: &mut AppModel, entity: &EntityData) {
+    if let Some(position) = entity.position(model.simulation_time()) {
+        ui.label(format!("Position  x{:.0}, y{:.0}", position.x, position.y));
+    }
+    if let Some(item) = component_item(entity) {
+        if let Some(config) = model.item_config(&item.item_config_key) {
+            ui.label(&config.description);
+        }
+        if item.amount > 1 {
+            ui.label(format!("Amount  {}", item.amount));
+        }
+        if let Some(damageable) = component_damageable(entity) {
+            ui.label(format!("Health  {}", damageable.hp));
+        }
+    }
+
+    let active_controlled_id = model
+        .active_controlled_entity()
+        .map(|controlled| controlled.entity_id.clone());
+    let is_active_player = active_controlled_id.as_ref() == Some(&entity.entity_id);
+    let is_character = component_character(entity).is_some();
+    let perspective_id = model
+        .perspective_entity()
+        .map(|perspective| perspective.entity_id.clone());
+    ui.horizontal_wrapped(|ui| {
+        if is_active_player {
+            if ui.button("Re-Roll").clicked() {
+                model.network.send("ReRollRequest", json!({}));
+            }
+            if ui.button("De-spawn").clicked() {
+                model.network.send("DespawnRequest", json!({}));
+                model.selected_entity = None;
+            }
+        }
+        if is_character && perspective_id.as_ref() != Some(&entity.entity_id) {
+            if ui.button("View Perspective").clicked() {
+                model.network.send(
+                    "SetShouldSpectateByDefaultRequest",
+                    json!({ "shouldSpectateByDefault": false }),
+                );
+                model.network.send(
+                    "SetPerspectiveEntityIdOverrideRequest",
+                    json!({ "perspectiveEntityIdOverride": entity.entity_id }),
+                );
+                model.pending_camera_center = entity.position(model.simulation_time());
+            }
+        } else if is_character && !is_active_player && ui.button("Clear Perspective").clicked() {
+            model.network.send(
+                "SetPerspectiveEntityIdOverrideRequest",
+                json!({ "perspectiveEntityIdOverride": null }),
+            );
+        }
+        if let Some(position) = entity.position(model.simulation_time())
+            && ui.button("Center Camera").clicked()
+        {
+            model.pending_camera_center = Some(position);
+        }
+    });
+
+    if let Some(agent) = component_agent(entity) {
+        ui.add_space(5.0);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgba_unmultiplied(40, 50, 30, 24))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(7))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("{} agent", agent.agent_type));
+                    ui.label(format!("${:.4}", agent.cost_dollars));
+                    ui.label(format!("{} prompts", agent.total_prompts));
+                    if let Some(last) = agent.last_agent_response_unix_time {
+                        ui.label(format!(
+                            "updated {:.1}s ago",
+                            (unix_time_seconds() - last).max(0.0)
+                        ));
+                    }
+                });
+            });
+    }
+}
+
+fn inspection_debug(
+    ui: &mut egui::Ui,
+    model: &AppModel,
+    entity: &EntityData,
+    textures: &HashMap<String, egui::TextureId>,
+) {
+    ui.strong(format!("Entity  {}", entity.entity_id));
+    if let Some(agent) = component_agent(entity) {
+        ui.add_space(6.0);
+        ui.heading("Agent");
+        egui::Grid::new(format!("agent-grid:{}", entity.entity_id))
+            .num_columns(2)
+            .striped(true)
+            .show(ui, |ui| {
+                inspection_grid_row(ui, "Core personality", &agent.core_personality);
+                inspection_grid_row(ui, "Agent ID", &agent.agent_id);
+                inspection_grid_row(ui, "Agent type", &agent.agent_type);
+                inspection_grid_row(
+                    ui,
+                    "Status",
+                    agent.agent_status.as_deref().unwrap_or("Unknown"),
+                );
+                inspection_grid_row(
+                    ui,
+                    "Integration",
+                    agent
+                        .agent_integration_status
+                        .as_deref()
+                        .unwrap_or("Unknown"),
+                );
+                inspection_grid_row(
+                    ui,
+                    "Observation distance",
+                    &format!("{:.0}", agent.observation_distance),
+                );
+                inspection_grid_row(ui, "Input tokens", &agent.total_input_tokens.to_string());
+                inspection_grid_row(ui, "Output tokens", &agent.total_output_tokens.to_string());
+                inspection_grid_row(ui, "Prompt count", &agent.total_prompts.to_string());
+                inspection_grid_row(
+                    ui,
+                    "Agent requests",
+                    &agent.total_remote_agent_requests.to_string(),
+                );
+                inspection_grid_row(ui, "Cost", &format!("${:.6}", agent.cost_dollars));
+                if let Some(last) = agent.last_agent_response_unix_time {
+                    inspection_grid_row(
+                        ui,
+                        "Status age",
+                        &format!("{:.1}s", (unix_time_seconds() - last).max(0.0)),
+                    );
+                }
+            });
+
+        inspection_code_section(
+            ui,
+            "Running Action",
+            agent.current_action_timeline.as_deref(),
+        );
+        if let Some(script_id) = &agent.executing_script_id {
+            ui.strong(format!("Agent Script ({script_id})"));
+            inspection_code(ui, agent.executing_script.as_deref().unwrap_or(""));
+        }
+        inspection_code_section(
+            ui,
+            "Remote Debug Info",
+            (!agent.agent_remote_debug_info.is_empty())
+                .then_some(agent.agent_remote_debug_info.as_str()),
+        );
+    }
+
+    if let Some(inventory) = component_inventory(entity) {
+        ui.add_space(8.0);
+        ui.heading("Inventory");
+        if inventory.item_stacks.is_empty() {
+            ui.label("Empty");
+        }
+        for stack in &inventory.item_stacks {
+            ui.horizontal(|ui| {
+                if let Some(config) = model.item_config(&stack.item_config_key) {
+                    item_icon(ui, config, textures, 30.0);
+                    ui.label(&config.name);
+                } else {
+                    ui.label(&stack.item_config_key);
+                }
+                ui.label(format!("×{}", stack.amount));
+                if stack.is_equipped {
+                    ui.strong("Equipped");
+                }
+            });
+        }
+    }
+
+    ui.add_space(8.0);
+    ui.heading("Raw Entity Data");
+    for component in &entity.components {
+        egui::CollapsingHeader::new(component.type_name())
+            .id_salt(format!(
+                "raw:{}:{}",
+                entity.entity_id,
+                component.type_name()
+            ))
+            .show(ui, |ui| {
+                let json = serde_json::to_string_pretty(component)
+                    .unwrap_or_else(|error| format!("Could not serialize component: {error}"));
+                inspection_code(ui, &json);
+            });
+    }
+}
+
+fn inspection_grid_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.label(label);
+    ui.strong(value);
+    ui.end_row();
+}
+
+fn inspection_code_section(ui: &mut egui::Ui, title: &str, value: Option<&str>) {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return;
+    };
+    ui.add_space(8.0);
+    ui.strong(title);
+    inspection_code(ui, value);
+}
+
+fn inspection_code(ui: &mut egui::Ui, value: &str) {
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 185))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::same(7))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(value).monospace()).wrap());
+        });
+}
+
+fn agent_status_color(status: &str) -> egui::Color32 {
+    match status.to_ascii_lowercase().as_str() {
+        "error" | "ratelimited" | "rate_limited" => egui::Color32::from_rgb(190, 45, 45),
+        "idle" => egui::Color32::from_rgb(39, 125, 66),
+        _ => egui::Color32::from_rgb(177, 109, 20),
+    }
+}
+
+fn unix_time_seconds() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |duration| duration.as_secs_f64())
+}
+
 fn inventory_ui(
     ui: &mut egui::Ui,
     model: &mut AppModel,
@@ -1882,17 +2270,25 @@ fn quick_inventory(
 
 fn activity_entry_ui(
     ui: &mut egui::Ui,
-    model: &AppModel,
+    model: &mut AppModel,
     entry: &ActivityStreamEntry,
     textures: &HashMap<String, egui::TextureId>,
 ) {
     let source = entry
         .source_entity_id
         .as_ref()
-        .and_then(|id| model.entities.get(id));
+        .and_then(|id| model.entities.get(id))
+        .cloned();
     ui.horizontal_top(|ui| {
-        if let Some(character) = source.and_then(component_character) {
-            profile_icon(ui, character, textures, 38.0);
+        if let Some(character) = source.as_ref().and_then(component_character) {
+            let source_id = source.as_ref().map(|source| source.entity_id.clone());
+            if profile_icon(ui, character, textures, 38.0)
+                .on_hover_text("Inspect and center")
+                .clicked()
+            {
+                model.selected_entity = source_id;
+                model.pending_camera_center = entry.source_location;
+            }
         } else {
             ui.add_space(40.0);
         }
@@ -1917,6 +2313,14 @@ fn activity_entry_ui(
                 && let Some(config) = model.item_config(key)
             {
                 item_icon(ui, config, textures, 36.0);
+            }
+            if let Some(long_message) = &entry.long_message
+                && ui.button("View details").clicked()
+            {
+                model.viewing_long_message = Some(LongMessage {
+                    title: activity_title(model, entry),
+                    message: long_message.clone(),
+                });
             }
             ui.small(format_time(entry.time));
         });
@@ -2088,7 +2492,7 @@ fn profile_icon(
     textures: &HashMap<String, egui::TextureId>,
     size: f32,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
     paint_profile(ui, character, textures, rect);
     response
 }
@@ -2167,6 +2571,34 @@ fn paint_path(
     }
 }
 
+fn long_message_panel(ctx: &egui::Context, model: &mut AppModel) {
+    let Some(details) = model.viewing_long_message.clone() else {
+        return;
+    };
+    egui::Window::new(&details.title)
+        .id(egui::Id::new("long-message-panel"))
+        .collapsible(false)
+        .resizable(true)
+        .default_width(680.0)
+        .default_height(480.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(details.message.clone());
+                }
+                if ui.button("Close").clicked() {
+                    model.viewing_long_message = None;
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::both()
+                .id_salt("long-message-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| inspection_code(ui, &details.message));
+        });
+}
+
 fn modal_panels(ctx: &egui::Context, model: &mut AppModel) {
     if model.show_help {
         egui::Window::new("How to Play")
@@ -2178,7 +2610,7 @@ fn modal_panels(ctx: &egui::Context, model: &mut AppModel) {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
                     ui.heading("Explore, gather, craft, and collaborate");
-                    ui.label("Click or tap the ground to move. Click an entity to select it. When an interaction is available, use the large blue action button or press Space.");
+                    ui.label("Click or tap the ground to move. Right-click an entity to inspect it; repeated clicks cycle overlapping entities. Press Escape to close the inspector. When an interaction is available, use the large blue action button or press Space.");
                     ui.separator();
                     ui.strong("Inventory and crafting");
                     ui.label("Pick up resources, equip tools from the quick bar, harvest trees with an axe, break boulders with a pickaxe, craft new tools, prepare farm plots with a hoe, plant seeds, and harvest the result.");
@@ -2216,6 +2648,12 @@ fn modal_panels(ctx: &egui::Context, model: &mut AppModel) {
 fn component_item(entity: &EntityData) -> Option<&ItemComponentData> {
     entity.components.iter().find_map(|v| match v {
         protocol::Component::ItemComponentData(value) => Some(value),
+        _ => None,
+    })
+}
+fn component_damageable(entity: &EntityData) -> Option<&DamageableComponentData> {
+    entity.components.iter().find_map(|v| match v {
+        protocol::Component::DamageableComponentData(value) => Some(value),
         _ => None,
     })
 }
