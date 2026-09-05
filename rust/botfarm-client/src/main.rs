@@ -1,7 +1,9 @@
 mod network;
 
 use bevy::{asset::AssetPlugin, prelude::*, window::PrimaryWindow};
-use bevy_egui::{EguiContexts, EguiPlugin, egui};
+use bevy_egui::{
+    EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui, input::egui_wants_any_pointer_input,
+};
 use botfarm_protocol::{self as protocol, *};
 use network::{NetworkClient, NetworkEvent};
 use rand::Rng;
@@ -39,11 +41,11 @@ fn main() {
                 receive_network,
                 sync_world.after(receive_network),
                 animate_world.after(sync_world),
-                game_input,
+                game_input.run_if(not(egui_wants_any_pointer_input)),
                 camera_controls,
-                ui,
             ),
         )
+        .add_systems(EguiPrimaryContextPass, ui)
         .run();
 }
 
@@ -400,15 +402,9 @@ fn game_input(
     buttons: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<WorldCamera>>,
-    mut contexts: EguiContexts,
     mut model: ResMut<AppModel>,
 ) {
-    if !buttons.just_pressed(MouseButton::Left)
-        || contexts
-            .ctx_mut()
-            .is_ok_and(|ctx| ctx.wants_pointer_input())
-        || model.snapshot.is_none()
-    {
+    if !buttons.just_pressed(MouseButton::Left) || model.snapshot.is_none() {
         return;
     }
     let Ok(window) = windows.single() else { return };
