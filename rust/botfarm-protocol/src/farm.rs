@@ -69,6 +69,8 @@ pub struct Farmstead {
     pub workshop_upgraded: bool,
     pub wagon_upgraded: bool,
     pub batch: Option<Batch>,
+    #[serde(default)]
+    pub skills: crate::market::MarketSkills,
 }
 
 pub const UPGRADE_COST: u32 = 8;
@@ -79,7 +81,7 @@ impl Farmstead {
         self.stock.get(&product).copied().unwrap_or(0)
     }
     pub fn capacity(&self) -> u32 {
-        if self.wagon_upgraded { 8 } else { 4 }
+        (if self.wagon_upgraded { 8 } else { 4 }) + 2 * self.skills.hauling
     }
     pub fn yield_for(&self, product: Produce) -> u32 {
         let base = match product {
@@ -87,11 +89,17 @@ impl Farmstead {
             Produce::Basil => 4,
             Produce::Preserves => 3,
         };
-        if self.workshop_upgraded {
+        let harvest = if self.workshop_upgraded {
             base * 2
         } else {
             base
-        }
+        };
+        harvest
+            + if product == self.specialty_product() {
+                self.skills.production * 2
+            } else {
+                0
+            }
     }
 }
 
@@ -118,6 +126,19 @@ pub enum FarmAction {
     Sell {
         product: Produce,
         units: u32,
+    },
+    MarketDelivery {
+        day: u32,
+        product: Produce,
+        units: u32,
+    },
+    OpenMarket {
+        day: u32,
+        commission: crate::market::Commission,
+    },
+    LearnSkill {
+        skill: crate::market::Skill,
+        rank: u32,
     },
     UpgradeWorkshop,
     UpgradeWagon,

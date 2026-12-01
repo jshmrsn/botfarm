@@ -90,6 +90,7 @@ impl Simulation {
                 )],
             },
         );
+        self.spawn_market();
         let mut rng = rand::rng();
         for (key, count, radius) in [
             ("tree", 200, 2048.0),

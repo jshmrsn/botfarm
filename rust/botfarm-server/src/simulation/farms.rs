@@ -1,7 +1,87 @@
 use super::*;
-use botfarm_protocol::farm::*;
+use botfarm_protocol::{farm::*, market::*};
 
 impl Simulation {
+    pub(super) fn spawn_market(&mut self) {
+        // Use the building footprint so walking and freight routing respect the market gate.
+        let id = self.spawn_item("house", 1, Vec2::new(2290., 2610.), false);
+        let mut entity = self.entities.remove(&id).unwrap();
+        entity.entity_id = MARKET_ID.into();
+        entity
+            .components
+            .push(Component::VillageMarket(VillageMarket::new(
+                1,
+                Commission::VillagePicnic,
+            )));
+        self.entities.insert(entity.entity_id.clone(), entity);
+    }
+
+    fn market_mut(&mut self) -> &mut VillageMarket {
+        self.entities
+            .get_mut(MARKET_ID)
+            .unwrap()
+            .components
+            .iter_mut()
+            .find_map(|c| match c {
+                Component::VillageMarket(m) => Some(m),
+                _ => None,
+            })
+            .expect("market entity has an order book")
+    }
+
+    fn receive_market_delivery(&mut self, load: &Freight) {
+        let payment = load.units * crate_price(load.product);
+        let source = self.farm_mut(&load.source);
+        source.coins = source.coins.saturating_add(payment);
+        let name = source.name.clone();
+        let book = self.market_mut();
+        *book
+            .deliveries
+            .entry(load.source.clone())
+            .or_default()
+            .entry(load.product)
+            .or_default() += load.units;
+        let commission = book.commission;
+        let complete = book.complete();
+        let contributors: Vec<_> = if complete {
+            book.deliveries.keys().cloned().collect()
+        } else {
+            vec![load.source.clone()]
+        };
+        for id in contributors {
+            if complete {
+                let f = self.farm_mut(&id);
+                f.coins = f.coins.saturating_add(commission.bonus());
+                f.skills.ribbons = f.skills.ribbons.saturating_add(1);
+                f.skills.fairs = f.skills.fairs.saturating_add(1);
+            }
+            self.publish_farm_entity(&id);
+        }
+        self.publish_farm_entity(MARKET_ID);
+        self.add_activity(
+            None,
+            Some(format!(
+                "{name} delivered {} {} to the market for {payment} coins.",
+                load.units,
+                load.product.label().to_lowercase()
+            )),
+            None,
+            None,
+        );
+        if complete {
+            self.add_activity(
+                None,
+                Some(format!(
+                    "{} is ready! Each contributing farm earned a ribbon and {} bonus coins.",
+                    commission.title(),
+                    commission.bonus()
+                )),
+                None,
+                None,
+            );
+        }
+    }
+
     fn publish_farm_entity(&mut self, id: &str) {
         self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
             entity_data: self.entities[id].clone(),
@@ -61,6 +141,7 @@ impl Simulation {
                     stock: BTreeMap::new(),
                     coins: 0,
                     batch: None,
+                    skills: Default::default(),
                     wagon_upgraded: false,
                     workshop_upgraded: false,
                 }));
@@ -154,6 +235,56 @@ impl Simulation {
                 farm.coins -= UPGRADE_COST;
                 *upgraded = true;
             }
+            FarmAction::LearnSkill { skill, rank } => {
+                let skills = &mut self.farm_mut(&id).skills;
+                if rank >= MAX_SKILL || skills.rank(skill) != rank || skills.ribbons < rank + 1 {
+                    return Err("That training is unavailable.".into());
+                }
+                skills.ribbons -= rank + 1;
+                match skill {
+                    Skill::Production => skills.production += 1,
+                    Skill::Hauling => skills.hauling += 1,
+                }
+            }
+            FarmAction::OpenMarket { day, commission } => {
+                let book = self.market_mut();
+                if day != book.day || !book.complete() || commission == book.commission {
+                    return Err("Choose a new order after the market closes.".into());
+                }
+                *book = VillageMarket::new(
+                    day.checked_add(1).ok_or("Market season is over")?,
+                    commission,
+                );
+                self.publish_farm_entity(MARKET_ID);
+                self.add_activity(
+                    Some(player),
+                    Some(format!(
+                        "The village booked {}.",
+                        commission.title().to_lowercase()
+                    )),
+                    None,
+                    None,
+                );
+                return Ok(());
+            }
+            FarmAction::MarketDelivery {
+                day,
+                product,
+                units,
+            } => {
+                let book = self.entities[MARKET_ID].market().unwrap();
+                let reserved = book.in_transit(
+                    product,
+                    self.entities.values().filter_map(EntityData::freight),
+                );
+                if day != book.day
+                    || farm.specialty != supplier(product)
+                    || units > book.needed(product).saturating_sub(reserved)
+                {
+                    return Err("Check the open crates and specialty on the market board.".into());
+                }
+                self.load_wagon(&id, MARKET_ID, product, units)?;
+            }
             FarmAction::Dispatch {
                 destination,
                 product,
@@ -168,17 +299,7 @@ impl Simulation {
                 {
                     return Err("Choose a neighboring farm.".into());
                 }
-                if units == 0 || units > farm.capacity() || units > farm.count(product) {
-                    return Err("Check stock and wagon capacity.".into());
-                }
-                if self
-                    .entities
-                    .values()
-                    .any(|e| e.freight().is_some_and(|load| load.source == id))
-                {
-                    return Err("Your wagon is making a delivery.".into());
-                }
-                self.dispatch_wagon(&id, &destination, product, units);
+                self.load_wagon(&id, &destination, product, units)?;
             }
             FarmAction::Found { .. } => unreachable!(),
         }
@@ -186,7 +307,25 @@ impl Simulation {
         Ok(())
     }
 
-    fn dispatch_wagon(&mut self, source: &str, destination: &str, product: Produce, units: u32) {
+    fn load_wagon(
+        &mut self,
+        source: &str,
+        destination: &str,
+        product: Produce,
+        units: u32,
+    ) -> Result<(), String> {
+        let farm = self.entities[source].farm().unwrap();
+        if units == 0 || units > farm.capacity() || units > farm.count(product) {
+            return Err("Check stock and wagon capacity.".into());
+        }
+        if self
+            .entities
+            .values()
+            .any(|e| e.freight().is_some_and(|load| load.source == source))
+        {
+            return Err("Your wagon is making a delivery.".into());
+        }
+
         let departed = self.simulation_time;
         let gate = |id: &str| {
             let pos = self.entities[id].position(departed).unwrap();
@@ -195,11 +334,8 @@ impl Simulation {
         let start = gate(source);
         let end = gate(destination);
         let path = self.find_walking_path(start, end);
-        let speed = if self.entities[source].farm().unwrap().wagon_upgraded {
-            44.0
-        } else {
-            28.0
-        };
+        let speed = if farm.wagon_upgraded { 44.0 } else { 28.0 }
+            * (1.0 + 0.15 * farm.skills.hauling as f64);
         let mut frames = vec![KeyFrame {
             time: departed,
             value: start,
@@ -241,6 +377,7 @@ impl Simulation {
             },
         );
         self.publish_farm_entity(&id);
+        Ok(())
     }
 
     pub(super) fn finish_batch(&mut self, id: &str) {
@@ -252,6 +389,11 @@ impl Simulation {
 
     pub(super) fn deliver_freight(&mut self, id: &str) {
         let load = self.entities[id].freight().unwrap().clone();
+        if load.destination == MARKET_ID {
+            self.receive_market_delivery(&load);
+            self.destroy_entity(id);
+            return;
+        }
         let from = self.entities[&load.source].farm().unwrap().name.clone();
         let farm = self.farm_mut(&load.destination);
         *farm.stock.entry(load.product).or_default() += load.units;
@@ -264,5 +406,165 @@ impl Simulation {
         self.publish_farm_entity(&load.destination);
         self.destroy_entity(id);
         self.add_activity(None, Some(message), None, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn market_reserves_crates_and_rewards_each_contributing_farm_once() {
+        use FarmAction::*;
+        use Produce::*;
+        let scenario = catalog::scenarios()
+            .into_iter()
+            .find(|s| s.identifier == "default-no-agent")
+            .unwrap();
+        let mut sim = Simulation::new("fair".into(), scenario, "host".into(), false);
+        for (name, specialty) in [
+            ("Aster", Specialty::MarketGarden),
+            ("Thyme", Specialty::HerbKitchen),
+            ("Fern", Specialty::MarketGarden),
+        ] {
+            sim.connect(ConnectionRequest {
+                simulation_id: "fair".into(),
+                client_id: name.into(),
+                user_id: name.into(),
+                user_secret: name.into(),
+            });
+            sim.farm_action(
+                name,
+                Found {
+                    name: name.into(),
+                    specialty,
+                },
+            )
+            .unwrap();
+            sim.farm_action(name, Grow).unwrap();
+        }
+        let farm_id = |sim: &Simulation, name: &str| {
+            sim.entities
+                .values()
+                .find(|e| e.farm().is_some_and(|f| f.name == name))
+                .unwrap()
+                .entity_id
+                .clone()
+        };
+        let a = farm_id(&sim, "Aster");
+        let k = farm_id(&sim, "Thyme");
+        let f = farm_id(&sim, "Fern");
+        let shipment = |product, units| MarketDelivery {
+            day: 1,
+            product,
+            units,
+        };
+        sim.tick(20.);
+        assert!(sim.farm_action("Aster", shipment(Preserves, 1)).is_err());
+        sim.farm_action(
+            "Aster",
+            Dispatch {
+                destination: k.clone(),
+                product: Tomatoes,
+                units: 3,
+            },
+        )
+        .unwrap();
+        assert!(sim.farm_action("Aster", shipment(Tomatoes, 3)).is_err());
+        sim.tick(1000.);
+        sim.farm_action("Thyme", Cook).unwrap();
+        sim.farm_action("Aster", shipment(Tomatoes, 3)).unwrap();
+        assert_eq!(
+            sim.entities[MARKET_ID]
+                .market()
+                .unwrap()
+                .delivered(Tomatoes),
+            0
+        );
+        assert!(sim.farm_action("Fern", shipment(Tomatoes, 1)).is_err());
+        assert_eq!(sim.entities[&f].farm().unwrap().count(Tomatoes), 6);
+        sim.disconnect("Aster");
+        sim.tick(1000.);
+        let book = sim.entities[MARKET_ID].market().unwrap();
+        assert_eq!(book.delivered(Tomatoes), 3);
+        assert!(!book.complete());
+        sim.farm_action("Thyme", shipment(Preserves, 3)).unwrap();
+        assert!(
+            sim.farm_action(
+                "Thyme",
+                OpenMarket {
+                    day: 1,
+                    commission: Commission::SeedSwap
+                }
+            )
+            .is_err()
+        );
+        sim.tick(1000.);
+        sim.tick(1000.);
+        assert!(sim.entities[MARKET_ID].market().unwrap().complete());
+        for (id, money) in [(&a, 12), (&k, 24)] {
+            let farm = sim.entities[id].farm().unwrap();
+            assert_eq!(
+                (farm.coins, farm.skills.ribbons, farm.skills.fairs),
+                (money, 1, 1)
+            );
+        }
+        assert_eq!(sim.entities[&f].farm().unwrap().skills.ribbons, 0);
+        sim.connect(ConnectionRequest {
+            simulation_id: "fair".into(),
+            client_id: "Aster".into(),
+            user_id: "Aster".into(),
+            user_secret: "Aster".into(),
+        });
+        sim.farm_action(
+            "Aster",
+            LearnSkill {
+                skill: Skill::Hauling,
+                rank: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            sim.farm_action(
+                "Aster",
+                LearnSkill {
+                    skill: Skill::Hauling,
+                    rank: 0
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(sim.entities[&a].farm().unwrap().capacity(), 6);
+        sim.farm_action(
+            "Thyme",
+            LearnSkill {
+                skill: Skill::Production,
+                rank: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(sim.entities[&k].farm().unwrap().yield_for(Preserves), 5);
+        assert_eq!(sim.entities[&k].farm().unwrap().yield_for(Basil), 4);
+        sim.farm_action(
+            "Thyme",
+            OpenMarket {
+                day: 1,
+                commission: Commission::SeedSwap,
+            },
+        )
+        .unwrap();
+        assert!(sim.farm_action("Fern", shipment(Tomatoes, 1)).is_err());
+        assert!(
+            sim.farm_action(
+                "Thyme",
+                OpenMarket {
+                    day: 1,
+                    commission: Commission::LanternSupper
+                }
+            )
+            .is_err()
+        );
+        let next = sim.entities[MARKET_ID].market().unwrap();
+        assert_eq!(next.day, 2);
+        assert!(next.deliveries.is_empty());
     }
 }
