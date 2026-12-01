@@ -129,6 +129,20 @@ impl MarketSkills {
         }
     }
 }
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TomatoRequest {
+    pub number: u32,
+    pub remaining: u32,
+}
+impl TomatoRequest {
+    pub fn open<'a>(&self, destination: &str, loads: impl Iterator<Item = &'a Freight>) -> u32 {
+        let arriving: u32 = loads
+            .filter(|w| w.destination == destination && w.product == Produce::Tomatoes)
+            .map(|w| w.units)
+            .sum();
+        self.remaining.saturating_sub(arriving)
+    }
+}
 impl Farmstead {
     pub fn specialty_product(&self) -> Produce {
         match self.specialty {

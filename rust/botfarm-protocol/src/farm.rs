@@ -71,6 +71,8 @@ pub struct Farmstead {
     pub batch: Option<Batch>,
     #[serde(default)]
     pub skills: crate::market::MarketSkills,
+    #[serde(default)]
+    pub request: crate::market::TomatoRequest,
 }
 
 pub const UPGRADE_COST: u32 = 8;
@@ -125,6 +127,17 @@ pub enum FarmAction {
     DepositTomatoes,
     Sell {
         product: Produce,
+        units: u32,
+    },
+    RequestTomatoes {
+        number: u32,
+    },
+    CancelRequest {
+        number: u32,
+    },
+    SupplyKitchen {
+        destination: EntityId,
+        number: u32,
         units: u32,
     },
     MarketDelivery {

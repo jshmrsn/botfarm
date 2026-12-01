@@ -142,6 +142,7 @@ impl Simulation {
                     coins: 0,
                     batch: None,
                     skills: Default::default(),
+                    request: Default::default(),
                     wagon_upgraded: false,
                     workshop_upgraded: false,
                 }));
@@ -206,11 +207,9 @@ impl Simulation {
                     return Err("Pick up tomatoes in the field first.".into());
                 }
                 self.take_item(user, "tomato", units)?;
-                *self
-                    .farm_mut(&id)
-                    .stock
-                    .entry(Produce::Tomatoes)
-                    .or_default() += units;
+                let f = self.farm_mut(&id);
+                *f.stock.entry(Produce::Tomatoes).or_default() += units;
+                f.request.remaining = f.request.remaining.saturating_sub(units);
             }
             FarmAction::Sell { product, units } => {
                 if units == 0 || units > farm.count(product) {
@@ -234,6 +233,58 @@ impl Simulation {
                 }
                 farm.coins -= UPGRADE_COST;
                 *upgraded = true;
+            }
+            FarmAction::RequestTomatoes { number } => {
+                let shortage = 3u32.saturating_sub(farm.count(Produce::Tomatoes));
+                let request = TomatoRequest {
+                    number: number.checked_add(1).ok_or("Request limit reached")?,
+                    remaining: shortage,
+                };
+                if farm.specialty != Specialty::HerbKitchen
+                    || farm.request.number != number
+                    || farm.request.remaining != 0
+                    || request.open(&id, self.entities.values().filter_map(EntityData::freight))
+                        == 0
+                {
+                    return Err(
+                        "Your kitchen already has tomatoes stored, requested or on the way.".into(),
+                    );
+                }
+                let message = format!(
+                    "{} requested tomatoes for its next batch of preserves.",
+                    farm.name
+                );
+                self.farm_mut(&id).request = request;
+                self.add_activity(Some(player), Some(message), None, None);
+            }
+            FarmAction::CancelRequest { number } => {
+                if farm.request.number != number {
+                    return Err("That request has changed.".into());
+                }
+                self.farm_mut(&id).request.remaining = 0;
+            }
+            FarmAction::SupplyKitchen {
+                destination,
+                number,
+                units,
+            } => {
+                let recipient = self
+                    .entities
+                    .get(&destination)
+                    .and_then(EntityData::farm)
+                    .ok_or("That kitchen is unavailable.")?;
+                if farm.specialty != Specialty::MarketGarden
+                    || recipient.specialty != Specialty::HerbKitchen
+                    || recipient.request.number != number
+                    || units
+                        > recipient.request.open(
+                            &destination,
+                            self.entities.values().filter_map(EntityData::freight),
+                        )
+                {
+                    return Err("That request has already been covered.".into());
+                }
+                self.load_wagon(&id, &destination, Produce::Tomatoes, units)?;
             }
             FarmAction::LearnSkill { skill, rank } => {
                 let skills = &mut self.farm_mut(&id).skills;
@@ -397,6 +448,9 @@ impl Simulation {
         let from = self.entities[&load.source].farm().unwrap().name.clone();
         let farm = self.farm_mut(&load.destination);
         *farm.stock.entry(load.product).or_default() += load.units;
+        if load.product == Produce::Tomatoes {
+            farm.request.remaining = farm.request.remaining.saturating_sub(load.units);
+        }
         let message = format!(
             "{from} delivered {} {} to {}.",
             load.units,
@@ -460,17 +514,22 @@ mod tests {
         };
         sim.tick(20.);
         assert!(sim.farm_action("Aster", shipment(Preserves, 1)).is_err());
-        sim.farm_action(
-            "Aster",
-            Dispatch {
-                destination: k.clone(),
-                product: Tomatoes,
-                units: 3,
-            },
-        )
-        .unwrap();
+        sim.farm_action("Thyme", RequestTomatoes { number: 0 })
+            .unwrap();
+        assert!(
+            sim.farm_action("Thyme", RequestTomatoes { number: 0 })
+                .is_err()
+        );
+        let supply = || SupplyKitchen {
+            destination: k.clone(),
+            number: 1,
+            units: 3,
+        };
+        sim.farm_action("Aster", supply()).unwrap();
+        assert!(sim.farm_action("Fern", supply()).is_err());
         assert!(sim.farm_action("Aster", shipment(Tomatoes, 3)).is_err());
         sim.tick(1000.);
+        assert_eq!(sim.entities[&k].farm().unwrap().request.remaining, 0);
         sim.farm_action("Thyme", Cook).unwrap();
         sim.farm_action("Aster", shipment(Tomatoes, 3)).unwrap();
         assert_eq!(
