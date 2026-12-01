@@ -223,6 +223,20 @@ impl Simulation {
                     self.destroy_entity(&id);
                 }
             }
+            "CustomizeAppearanceRequest" => {
+                let look: appearance::FarmerLook = serde_json::from_value(message.data)
+                    .map_err(|_| "Unknown wardrobe selection")?;
+                let id = self.player_id(&user_id).ok_or("no controlled character")?;
+                let entity = self.entities.get_mut(&id).unwrap();
+                let character =
+                    component_character_data_mut(entity).ok_or("entity is not a character")?;
+                look.apply(&mut character.body_selections);
+                let entity_data = entity.clone();
+                self.broadcast(ServerMessage::EntityCreatedWebSocketMessage {
+                    entity_data,
+                    simulation_time: self.simulation_time,
+                });
+            }
             "ReRollRequest" => self.reroll(&user_id, None, None, None)?,
             "MoveToPointRequest" => {
                 let point: Vec2 = serde_json::from_value(
@@ -1011,6 +1025,7 @@ impl Simulation {
         let entity = self.entities.get_mut(&id).unwrap();
         let character = component_character_data_mut(entity).ok_or("entity is not a character")?;
         character.body_selections = CharacterBodySelections {
+            wardrobe: character.body_selections.wardrobe,
             skin_color,
             body_type: body_type.clone(),
             head: Some(
@@ -2325,6 +2340,7 @@ fn character(name: &str) -> CharacterComponentData {
 fn player_character(name: &str) -> CharacterComponentData {
     let mut value = character(name);
     value.body_selections = CharacterBodySelections {
+        wardrobe: Default::default(),
         skin_color: "bronze".into(),
         body_type: "female".into(),
         head: Some("heads_human_female".into()),
@@ -2446,6 +2462,43 @@ mod tests {
             "secret".into(),
             false,
         )
+    }
+
+    #[test]
+    fn tailoring_updates_only_the_connected_wearer_and_survives_reconnect() {
+        use appearance::{FarmerLook, Hair, Headwear, Outfit};
+        let mut sim = simulation();
+        let login = |user: &str| ConnectionRequest {
+            simulation_id: "test".into(),
+            client_id: user.into(),
+            user_id: user.into(),
+            user_secret: "test".into(),
+        };
+        sim.connect(login("alice"));
+        sim.connect(login("bob"));
+        let read = |s: &Simulation, user: &str| {
+            let actor = &s.entities[&s.player_id(user).unwrap()];
+            FarmerLook::from_body(&component_character_data(actor).unwrap().body_selections)
+        };
+        let original = read(&sim, "bob");
+        let mut look = original;
+        look.hair = Hair::Curls;
+        look.wardrobe.headwear = Headwear::Straw;
+        look.wardrobe.outfit = Outfit::Apron;
+        let msg = |data| ClientMessage {
+            message_type: "CustomizeAppearanceRequest".into(),
+            data,
+            admin_request: None,
+        };
+        sim.handle_message("alice", msg(serde_json::to_value(look).unwrap()))
+            .unwrap();
+        assert_eq!(read(&sim, "bob"), original);
+        let mut invalid = serde_json::to_value(look).unwrap();
+        invalid["wardrobe"]["outfit"] = serde_json::json!("unlisted");
+        assert!(sim.handle_message("alice", msg(invalid)).is_err());
+        sim.disconnect("alice");
+        sim.connect(login("alice"));
+        assert_eq!(read(&sim, "alice"), look);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! Wire-compatible domain model shared by the Axum server and Bevy client.
+pub mod appearance;
 pub mod farm;
 
 use serde::{Deserialize, Serialize};
@@ -149,6 +150,8 @@ pub struct SpokenMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CharacterBodySelections {
+    #[serde(default)]
+    pub wardrobe: appearance::Wardrobe,
     pub skin_color: String,
     pub body_type: String,
     pub head: Option<String>,
@@ -162,6 +165,7 @@ pub struct CharacterBodySelections {
 impl Default for CharacterBodySelections {
     fn default() -> Self {
         Self {
+            wardrobe: Default::default(),
             skin_color: "light".into(),
             body_type: "male".into(),
             head: Some("heads_human_male".into()),
