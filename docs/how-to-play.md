@@ -1,5 +1,16 @@
 # How to Play
 
+## Farm together
+
+Join the same Rust simulation with two accounts or guest profiles. One player can create a **No Agents** simulation, open **Farm exchange** in the top-left corner, and click **Invite** to copy the code. The other player can enter it under **Join by code** on the main menu.
+
+1. Walk to the spot where you want your farm gate. Open **Farm exchange**, name the farm, and choose a specialty. A **Market garden** grows six tomatoes per harvest. An **Herb kitchen** grows four basil and can cook preserves. Each player owns one farm in a simulation.
+2. Select **Grow** on each farm. After 18 seconds the crop appears in its storehouse. You can also transfer tomatoes from your character’s inventory into your farm.
+3. In the garden’s **Freight yard**, select the kitchen, load three tomatoes and choose **Dispatch wagon**. Both players can track the shipment. The tomatoes become available when the wagon reaches the kitchen, even if its owner has disconnected.
+4. At the kitchen, cook three tomatoes and one basil into three jars of preserves. After 12 seconds you can ship some jars back to the grower or sell them for five coins each. Raw crops sell for one coin each.
+5. Spend eight coins on a **Workshop** to double the yield of future batches, or a **Freight wagon** to travel faster and carry eight units instead of four.
+
+The farm belongs to your player for the life of that simulation. Returning with the same account or guest profile restores control. To play two guests on one machine, use separate browser profiles, or launch desktop clients with different `BOTFARM_USER_ID` and `BOTFARM_USER_SECRET` pairs.
 
 ## Chat
 You can send chat messages with the chat input on the bottom center of the screen.  

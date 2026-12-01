@@ -1,3 +1,4 @@
+mod exchange;
 #[cfg(not(target_arch = "wasm32"))]
 mod network;
 #[cfg(target_arch = "wasm32")]
@@ -160,6 +161,8 @@ fn primary_window() -> Window {
 #[derive(Resource)]
 struct AppModel {
     network: NetworkClient,
+    exchange: exchange::ExchangeUi,
+    join_code: String,
     identity: Identity,
     authentication_required: Option<bool>,
     has_login_session: bool,
@@ -215,16 +218,12 @@ impl AppModel {
                 user_id: session.user_id.clone(),
                 user_secret: session.user_secret.clone(),
             })
-            .unwrap_or_else(|| Identity {
-                client_id: id("client"),
-                user_id: std::env::var("BOTFARM_USER_ID").unwrap_or_else(|_| "local-player".into()),
-                user_secret: configured_secret
-                    .clone()
-                    .unwrap_or_else(|| "local-player-secret".into()),
-            });
+            .unwrap_or_else(guest_identity);
         network.load_auth_config();
         Self {
             network,
+            exchange: Default::default(),
+            join_code: String::new(),
             identity,
             authentication_required: None,
             has_login_session: stored_session.is_some() || configured_secret.is_some(),
@@ -285,9 +284,7 @@ impl AppModel {
         clear_stored_auth_session();
         self.network.disconnect();
         self.clear_simulation_state();
-        self.identity.client_id = id("client");
-        self.identity.user_id = "local-player".into();
-        self.identity.user_secret = "local-player-secret".into();
+        self.identity = guest_identity();
         self.authenticated_email = None;
         self.has_login_session = false;
         self.login_code.clear();
@@ -389,6 +386,7 @@ impl AppModel {
     }
 
     fn clear_simulation_state(&mut self) {
+        self.exchange = Default::default();
         self.deleted_entities.extend(self.entities.keys().cloned());
         self.snapshot = None;
         self.entities.clear();
@@ -575,14 +573,14 @@ fn setup(
 fn capture_qa_screenshot(
     mut commands: Commands,
     time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
     request: Option<ResMut<QaScreenshot>>,
 ) {
     let Some(mut request) = request else { return };
-    if request.timer.tick(time.delta()).just_finished() {
+    if request.timer.tick(time.delta()).just_finished() || keys.just_pressed(KeyCode::F12) {
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(request.path.clone()));
-        commands.remove_resource::<QaScreenshot>();
     }
 }
 
@@ -654,19 +652,25 @@ fn receive_network(mut model: ResMut<AppModel>) {
                     .iter()
                     .map(|v| (v.entity_id.clone(), v.clone()))
                     .collect();
-                if model.selected_entity.is_none()
+                if model.snapshot.is_none()
                     && let Ok(selector) = std::env::var("BOTFARM_AUTO_INSPECT")
                 {
-                    model.selected_entity = model
-                        .entities
-                        .values()
-                        .find(|entity| {
-                            entity.entity_id == selector
-                                || component_character(entity).is_some_and(|character| {
-                                    character.name.eq_ignore_ascii_case(&selector)
+                    match selector.as_str() {
+                        "exchange/farmstead" => model.exchange.visit(None),
+                        "exchange/freight" => model.exchange.open_freight_yard(),
+                        _ => {
+                            model.selected_entity = model
+                                .entities
+                                .values()
+                                .find(|entity| {
+                                    entity.entity_id == selector
+                                        || component_character(entity).is_some_and(|character| {
+                                            character.name.eq_ignore_ascii_case(&selector)
+                                        })
                                 })
-                        })
-                        .map(|entity| entity.entity_id.clone());
+                                .map(|entity| entity.entity_id.clone())
+                        }
+                    }
                 }
                 let new_ids: Vec<_> = model.entities.keys().cloned().collect();
                 model.dirty_entities.extend(new_ids);
@@ -862,6 +866,9 @@ fn sync_world(
                 ))
                 .id();
             commands.entity(root).with_children(|parent| {
+                if let Some(farm) = data.farm() {
+                    spawn_farm_stall(parent, farm, &assets, scale);
+                }
                 parent.spawn((
                     Sprite {
                         image: visuals.ring.clone(),
@@ -876,7 +883,8 @@ fn sync_world(
                 parent.spawn((
                     Text2d::new(format!(
                         "{}{}",
-                        config.name,
+                        data.farm()
+                            .map_or(config.name.as_str(), |f| f.name.as_str()),
                         if item.amount > 1 {
                             format!(" (x{})", item.amount)
                         } else {
@@ -890,11 +898,57 @@ fn sync_world(
                     TextColor(Color::WHITE),
                     TextLayout::new_with_justify(Justify::Center),
                     Anchor::TOP_CENTER,
-                    Transform::from_xyz(-offset.x / scale, -30.0 / scale, 30.0 / scale),
+                    Transform::from_xyz(
+                        -offset.x / scale,
+                        if data.farm().is_some() {
+                            -89.0 / scale
+                        } else {
+                            -30.0 / scale
+                        },
+                        30.0 / scale,
+                    ),
                     Visibility::Hidden,
                     ItemLabel { owner: id.clone() },
                 ));
             });
+        } else if let Some(load) = data.freight() {
+            let wood = Color::srgb(0.42, 0.22, 0.12);
+            let cargo = match load.product {
+                farm::Produce::Tomatoes => Color::srgb(0.81, 0.28, 0.17),
+                farm::Produce::Basil => Color::srgb(0.34, 0.52, 0.20),
+                farm::Produce::Preserves => Color::srgb(0.85, 0.56, 0.19),
+            };
+            commands
+                .spawn((
+                    Transform::from_xyz(position.x, -position.y, position.y / 1000.),
+                    Visibility::Inherited,
+                    NetworkEntity { id: id.clone() },
+                ))
+                .with_children(|p| {
+                    for (x, y, w, h, color, z) in [
+                        (16., 2., 14., 3., wood, 0.),
+                        (0., 5., 32., 13., wood, 0.),
+                        (-8., 12., 10., 10., cargo, 0.01),
+                        (4., 12., 10., 10., cargo, 0.01),
+                        (0., 7., 35., 3., Color::srgb(0.85, 0.65, 0.34), 0.02),
+                    ] {
+                        p.spawn((
+                            Sprite::from_color(color, bevy::math::Vec2::new(w, h)),
+                            Transform::from_xyz(x, y, z),
+                        ));
+                    }
+                    for x in [-10., 10.] {
+                        p.spawn((
+                            Sprite {
+                                image: assets.load("misc/circle.png"),
+                                custom_size: Some(bevy::math::Vec2::splat(11.)),
+                                color: Color::srgb(0.17, 0.16, 0.12),
+                                ..default()
+                            },
+                            Transform::from_xyz(x, -2., 0.03),
+                        ));
+                    }
+                });
         } else if let Some(character) = component_character(data) {
             let is_agent = component_agent(data).is_some();
             let equipped = component_inventory(data)
@@ -1176,6 +1230,69 @@ fn direction_index((x, y): (f32, f32)) -> usize {
     }
 }
 
+fn spawn_farm_stall(
+    parent: &mut ChildSpawnerCommands,
+    farm: &farm::Farmstead,
+    assets: &AssetServer,
+    scale: f32,
+) {
+    let garden = farm.specialty == farm::Specialty::MarketGarden;
+    let awning = if garden {
+        Color::srgb(0.39, 0.53, 0.24)
+    } else {
+        Color::srgb(0.68, 0.31, 0.21)
+    };
+    let cream = Color::srgb(0.96, 0.87, 0.65);
+    let timber = Color::srgb(0.40, 0.23, 0.12);
+    parent
+        .spawn((
+            Transform::from_xyz(-78. / scale, -50. / scale, 0.18 / scale)
+                .with_scale(Vec3::splat(1. / scale)),
+            Visibility::Inherited,
+        ))
+        .with_children(|stall| {
+            let mut plank = |x, y, z, w, h, color| {
+                stall.spawn((
+                    Sprite::from_color(color, bevy::math::Vec2::new(w, h)),
+                    Transform::from_xyz(x, y, z),
+                ));
+            };
+            for x in [-22., 22.] {
+                plank(x, 0., 0., 4., 40., timber);
+            }
+            plank(0., -10., 0.01, 50., 11., timber);
+            plank(0., -5., 0.02, 54., 4., cream);
+            for i in 0..7 {
+                plank(
+                    (i - 3) as f32 * 8.,
+                    17.,
+                    0.03,
+                    8.,
+                    11.,
+                    if i % 2 == 0 { awning } else { cream },
+                );
+            }
+            if garden {
+                for x in [-13., -1., 11.] {
+                    stall.spawn((
+                        Sprite {
+                            image: assets.load("items/tomato/tomato.png"),
+                            custom_size: Some(bevy::math::Vec2::splat(12.)),
+                            ..default()
+                        },
+                        Transform::from_xyz(x, 1., 0.04),
+                    ));
+                }
+            } else {
+                for x in [-12., 0., 12.] {
+                    plank(x, 1., 0.04, 8., 11., awning);
+                    plank(x, 2., 0.05, 7., 4., cream);
+                    plank(x, 7., 0.05, 9., 2., timber);
+                }
+            }
+        });
+}
+
 fn update_world_decorations(
     model: Res<AppModel>,
     mut rings: Query<(&SelectionRing, &mut Visibility), Without<ItemLabel>>,
@@ -1194,6 +1311,10 @@ fn update_world_decorations(
     for (label, mut visibility) in &mut labels {
         *visibility = if model.selected_entity.as_ref() == Some(&label.owner)
             || auto_target.as_ref() == Some(&label.owner)
+            || model
+                .entities
+                .get(&label.owner)
+                .is_some_and(|e| e.farm().is_some())
         {
             Visibility::Inherited
         } else {
@@ -1455,7 +1576,8 @@ fn game_input(
     mut gesture: ResMut<PointerGesture>,
     mut model: ResMut<AppModel>,
 ) {
-    if model.snapshot.is_none() {
+    if model.snapshot.is_none() || model.exchange.open {
+        *gesture = PointerGesture::default();
         return;
     }
     let primary_pressed = buttons.just_pressed(MouseButton::Left);
@@ -1525,6 +1647,12 @@ fn game_input(
 }
 
 fn action_keyboard_input(keys: Res<ButtonInput<KeyCode>>, mut model: ResMut<AppModel>) {
+    if model.exchange.open {
+        if keys.just_pressed(KeyCode::Escape) {
+            model.exchange.open = false;
+        }
+        return;
+    }
     if keys.just_pressed(KeyCode::Escape) && model.selected_entity.take().is_some() {
         model.inspector_debug = false;
         return;
@@ -1537,11 +1665,16 @@ fn action_keyboard_input(keys: Res<ButtonInput<KeyCode>>, mut model: ResMut<AppM
 }
 
 fn camera_controls(
+    model: Res<AppModel>,
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mut wheel: MessageReader<bevy::input::mouse::MouseWheel>,
     mut camera: Query<(&mut Transform, &mut Projection), With<WorldCamera>>,
 ) {
+    if model.exchange.open {
+        wheel.clear();
+        return;
+    }
     let Ok((mut transform, mut projection)) = camera.single_mut() else {
         return;
     };
@@ -1597,12 +1730,16 @@ fn ui(
     if let Ok((camera, transform)) = camera.single() {
         speech_bubbles(ctx, camera, transform, &model);
     }
-    top_hud(ctx, &mut model, &ui_textures);
-    side_panels(ctx, &mut model, &ui_textures);
-    inspection_panel(ctx, &mut model, &ui_textures);
-    bottom_bar(ctx, &mut model, &ui_textures);
-    modal_panels(ctx, &mut model);
-    long_message_panel(ctx, &mut model);
+    if model.exchange.open {
+        exchange::show(ctx, &mut model);
+    } else {
+        top_hud(ctx, &mut model, &ui_textures);
+        side_panels(ctx, &mut model, &ui_textures);
+        inspection_panel(ctx, &mut model, &ui_textures);
+        bottom_bar(ctx, &mut model, &ui_textures);
+        modal_panels(ctx, &mut model);
+        long_message_panel(ctx, &mut model);
+    }
     if let Some(error) = model.last_error.clone() {
         egui::Window::new("Message")
             .collapsible(false)
@@ -1688,12 +1825,26 @@ fn top_hud(ctx: &egui::Context, model: &mut AppModel, textures: &HashMap<String,
         .fixed_pos(egui::pos2(5.0, 5.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            if ui
-                .add_sized([40.0, 40.0], egui::Button::new("☰").frame(true))
-                .clicked()
-            {
-                model.show_menu = !model.show_menu;
-            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_sized([40.0, 40.0], egui::Button::new("☰").frame(true))
+                    .clicked()
+                {
+                    model.show_menu = !model.show_menu;
+                }
+                if ui
+                    .add_sized(
+                        [108.0, 40.0],
+                        egui::Button::new(
+                            egui::RichText::new("Farm exchange").color(egui::Color32::WHITE),
+                        )
+                        .fill(exchange::PINE),
+                    )
+                    .clicked()
+                {
+                    model.exchange.open = true;
+                }
+            });
         });
 
     let characters = model
@@ -1821,6 +1972,24 @@ fn simulation_picker(ctx: &egui::Context, model: &mut AppModel) {
             if ui.button("Refresh simulations").clicked() {
                 model.network.refresh(model.identity.user_secret.clone());
             }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut model.join_code)
+                        .desired_width(140.0)
+                        .hint_text("Simulation code")
+                        .char_limit(8),
+                );
+                let code = model.join_code.trim().to_ascii_uppercase();
+                if ui
+                    .add_enabled(
+                        code.len() == 8 && code.bytes().all(|b| b.is_ascii_hexdigit()),
+                        egui::Button::new("Join by code"),
+                    )
+                    .clicked()
+                {
+                    model.connect_to_simulation(code);
+                }
+            });
             ui.add_space(12.0);
             let simulations = model.simulations.clone();
             for simulation in simulations {
@@ -2073,10 +2242,16 @@ fn inspection_header(
         } else if let Some(item) = component_item(entity) {
             if let Some(config) = model.item_config(&item.item_config_key) {
                 item_icon(ui, config, textures, 42.0);
-                ui.heading(&config.name);
+                ui.heading(
+                    entity
+                        .farm()
+                        .map_or(config.name.as_str(), |f| f.name.as_str()),
+                );
             } else {
                 ui.heading(&item.item_config_key);
             }
+        } else if entity.freight().is_some() {
+            ui.heading("Freight wagon");
         } else {
             ui.heading("Entity");
         }
@@ -2097,6 +2272,55 @@ fn inspection_header(
 }
 
 fn inspection_summary(ui: &mut egui::Ui, model: &mut AppModel, entity: &EntityData) {
+    if let Some(farm) = entity.farm() {
+        ui.strong(farm.specialty.label());
+        ui.label(format!(
+            "Storehouse   ·   {} tomatoes   ·   {} basil   ·   {} preserves",
+            farm.count(farm::Produce::Tomatoes),
+            farm.count(farm::Produce::Basil),
+            farm.count(farm::Produce::Preserves)
+        ));
+        let mine = farm.owner == model.identity.user_id;
+        if mine
+            || model
+                .entities
+                .values()
+                .any(|e| e.farm().is_some_and(|f| f.owner == model.identity.user_id))
+        {
+            if ui
+                .button(if mine {
+                    "Open farmstead"
+                } else {
+                    "Plan delivery here"
+                })
+                .clicked()
+            {
+                model.exchange.visit((!mine).then_some(&entity.entity_id));
+            }
+        }
+        return;
+    }
+    if let Some(wagon) = entity.freight() {
+        let farm_name = |id: &str| {
+            model
+                .entities
+                .get(id)
+                .and_then(EntityData::farm)
+                .map_or("Farm", |f| f.name.as_str())
+        };
+        ui.strong(format!(
+            "{} → {}",
+            farm_name(&wagon.source),
+            farm_name(&wagon.destination)
+        ));
+        ui.label(format!(
+            "{} {}   ·   Arrival in {:.0}s",
+            wagon.units,
+            wagon.product.label().to_lowercase(),
+            (wagon.arrival - model.simulation_time()).max(0.).ceil()
+        ));
+        return;
+    }
     if let Some(position) = entity.position(model.simulation_time()) {
         ui.label(format!("Position  x{:.0}, y{:.0}", position.x, position.y));
     }
@@ -3038,6 +3262,62 @@ fn item_name(model: &AppModel, key: &str) -> String {
 }
 fn id(prefix: &str) -> String {
     format!("{prefix}-{:016x}", rand::rng().random::<u64>())
+}
+
+fn guest_identity() -> Identity {
+    let (user_id, secret) = if let Ok(user) = std::env::var("BOTFARM_USER_ID") {
+        (user, "local-player-secret".to_owned())
+    } else {
+        stored_guest().unwrap_or_else(new_guest)
+    };
+    Identity {
+        client_id: id("client"),
+        user_id,
+        user_secret: std::env::var("BOTFARM_USER_SECRET").unwrap_or(secret),
+    }
+}
+
+fn new_guest() -> (String, String) {
+    (
+        id("guest"),
+        format!("{:032x}", rand::rng().random::<u128>()),
+    )
+}
+
+fn stored_guest() -> Option<(String, String)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let storage = web_sys::window()?.local_storage().ok()??;
+        const KEY: &str = "botfarm.guest.v1";
+        if let Ok(Some(value)) = storage.get_item(KEY)
+            && let Ok(guest) = serde_json::from_str(&value)
+        {
+            return Some(guest);
+        }
+        let guest = new_guest();
+        storage
+            .set_item(KEY, &serde_json::to_string(&guest).ok()?)
+            .ok()?;
+        Some(guest)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::{fs, io::Write};
+        let dir = std::env::home_dir()?.join(".botfarm");
+        let path = dir.join("guest.json");
+        let read = || serde_json::from_slice(&fs::read(&path).ok()?).ok();
+        if let Some(guest) = read() {
+            return Some(guest);
+        }
+        fs::create_dir_all(&dir).ok()?;
+        let guest = new_guest();
+        let mut file = tempfile::NamedTempFile::new_in(&dir).ok()?;
+        file.write_all(&serde_json::to_vec(&guest).ok()?).ok()?;
+        match file.persist_noclobber(&path) {
+            Ok(_) => Some(guest),
+            Err(_) => read(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -41,6 +41,8 @@ opens the browser. It requires `trunk` and the
 implementation remains available unchanged as a reference through `./dev.sh
 agent-kotlin`.
 
+For multiplayer farming, create a **No Agents** simulation and use **Farm exchange → Invite** to share its code. Another player can use **Join by code** on the same server. See the [farming guide](../docs/how-to-play.md#farm-together) for the garden-to-kitchen production and shipping loop.
+
 The server serves art from `client/public/assets`, avoiding a duplicate 366 MB
 asset tree. The old source directories are intentionally retained until API
 consumers have migrated.
@@ -63,11 +65,11 @@ consumers have migrated.
 | `BOTFARM_AGENT_SERVER_ENDPOINT` | `http://127.0.0.1:5002` | Simulation server's `/api/sync` agent service |
 | `BOTFARM_SERVER_URL` | `http://127.0.0.1:5001` | Client HTTP/WebSocket origin |
 | `BOTFARM_AUTO_SIMULATION` | unset | Connect the desktop client directly to a simulation id (useful for local QA) |
-| `BOTFARM_AUTO_INSPECT` | unset | Open the entity inspector for an entity id or character name after connecting (local QA) |
+| `BOTFARM_AUTO_INSPECT` | unset | Open an entity by ID or character name, or open `exchange/farmstead` or `exchange/freight` after connecting (local QA) |
 | `BOTFARM_INSPECTOR_DEBUG` | unset | Start the entity inspector with telemetry and raw component data expanded (`1`/`true`) |
-| `BOTFARM_SCREENSHOT_PATH` | unset | Capture the primary game window to this path after three seconds (local visual QA) |
-| `BOTFARM_USER_ID` | `local-player` | Stable local player identity used by the desktop client |
-| `BOTFARM_USER_SECRET` | `local-player-secret` | Local player secret; override when testing multiple identities |
+| `BOTFARM_SCREENSHOT_PATH` | unset | Capture the primary game window after three seconds and again on F12 (local visual QA) |
+| `BOTFARM_USER_ID` | saved guest identity | Override the desktop guest profile, for example to run a second farmer locally |
+| `BOTFARM_USER_SECRET` | saved guest secret | Set together with the user ID when testing multiple local identities |
 | `BOTFARM_AGENT_BIND` | `127.0.0.1:5002` | Rust agent listen address |
 | `BOTFARM_OPENAI_API_KEY` | unset | OpenAI API key (load from ignored `.env.local`) |
 | `BOTFARM_OPENAI_MODEL` | `gpt-5.6-luna` | Responses API model used for decisions |

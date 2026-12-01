@@ -377,9 +377,12 @@ fn send_failure(sender: &Sender<NetworkEvent>, error: RequestFailure) {
 }
 
 fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>, timeout: Option<Duration>) {
-    if let MaybeTlsStream::Plain(stream) = stream {
-        let _ = stream.set_read_timeout(timeout);
-    }
+    let tcp = match stream {
+        MaybeTlsStream::Plain(tcp) => tcp,
+        MaybeTlsStream::Rustls(tls) => &mut tls.sock,
+        _ => return,
+    };
+    let _ = tcp.set_read_timeout(timeout);
 }
 
 #[cfg(test)]
