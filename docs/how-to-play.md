@@ -1,5 +1,11 @@
 # How to Play
 
+## Your farmer in 3D
+
+Open **Wardrobe** while controlling your character. Choose a build, height, complexion, hairstyle and eye color under **Appearance**. Under **Workwear**, choose overalls, an apron or a jacket, dye the fabric and try on headwear. Rotate the model to see the back. **Save appearance** updates your character for everyone in the simulation. **Cancel** or Escape returns to the farm.
+
+Click the ground to walk, drag to pan, and scroll to zoom. Right-click a character, building, item or passing wagon to inspect it. Repeated right-clicks cycle through overlapping objects.
+
 ## Farm together
 
 Join the same Rust simulation with two accounts or guest profiles. One player can create a **No Agents** simulation, open **Farm exchange** in the top-left corner, and click **Invite** to copy the code. The other player can enter it under **Join by code** on the main menu.

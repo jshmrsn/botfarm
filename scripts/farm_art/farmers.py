@@ -56,6 +56,17 @@ def farmer_models():
                     m.blob((.20*math.sin(a)*(1-row*.23),.32+.105*row+.048*math.cos(a),-.02+.173*math.cos(a)),(.086,.09,.078),WHITE,7,4,a)
         else:
             for i in range(5): m.blob((-.135+i*.061,.408+.017*i,.119),(.075,.067,.070),WHITE,7,4,i)
+    # Clip the crown underneath a hat while retaining fringe and sideburns.
+    for key in ["crop","sweep","bun","curls"]:
+        tucked=part("hair-"+key+"-tucked")
+        for tri,col in parts["hair-"+key].tris:
+            polygon=[]
+            for a,b in zip(tri,tri[1:]+tri[:1]):
+                if a[1]<.387: polygon.append(a)
+                if (a[1]<.387)!=(b[1]<.387):
+                    t=(.387-a[1])/(b[1]-a[1])
+                    polygon.append(tuple(x+(y-x)*t for x,y in zip(a,b)))
+            for i in range(1,len(polygon)-1): tucked.tri(polygon[0],polygon[i],polygon[i+1],col)
     m=part("hat-straw")
     m.rings([(0,.376,-.01,.36,.33),(0,.39,-.012,.37,.325),(0,.409,-.01,.23,.21),(0,.526,-.015,.217,.198),(0,.571,-.01,.168,.139)],"d5af6d",20)
     m.rings([(0,.404,-.012,.232,.212),(0,.442,-.013,.228,.209)],"895c42",20)
@@ -89,6 +100,7 @@ def farmer_models():
     m=part("forearm")
     m.rings([(0,-.235,.008,.057,.055),(0,-.134,.003,.072,.07),(0,-.035,0,.081,.075),(0,.018,0,.071,.069)],WHITE,10)
     m.blob((0,-.257,.018),(.064,.090,.061),WHITE,10,5)
+    m.blob((.026,-.241,.064),(.033,.050,.037),WHITE,8,4)
     m=part("thigh")
     m.rings([(0,-.39,.003,.089,.092),(0,-.25,0,.102,.099),(0,-.07,0,.122,.115),(0,.028,0,.105,.113)],"405562",12)
     m=part("shin")

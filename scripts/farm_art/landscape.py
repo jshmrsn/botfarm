@@ -183,7 +183,7 @@ def world_models():
     def vertex(i,j): return ((i/n-.5)*span,0,(j/n-.5)*span)
     for i in range(n):
         for j in range(n):
-            col=shade("b4bd72",.98+.022*math.sin(i*.48+j*.39)+r.uniform(-.015,.015))
+            col=shade("a3b87c",.98+.022*math.sin(i*.48+j*.39)+r.uniform(-.015,.015))
             m.quad(vertex(i,j),vertex(i,j+1),vertex(i+1,j+1),vertex(i+1,j),col)
     models["pasture"]=m
     m=Model()

@@ -33,6 +33,6 @@ def icon(name,model,human=False):
     img.resize((80,80),Image.Resampling.LANCZOS).save(icons/(name+".png"))
 for name in ["tree","boulder","stone","wood","house","axe","hoe","pickaxe","farm-plot","tomato","tomato-seeds"]:
     icon(name,models["oak" if name=="tree" else name])
-for name in ["face","features","iris","hair-crop","hair-sweep","hair-bun","hair-curls","hat-straw","hat-scarf"]:
+for name in [name for name in models if name.startswith(("hat-","hair-")) or name in ("face","features","iris")]:
     icon(name,models[name],True)
-print(f"Baked {len(models)} meshes and 20 icons")
+print(f"Baked {len(models)} meshes and {len(list(icons.glob('*.png')))} icons")

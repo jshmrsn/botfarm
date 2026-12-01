@@ -2,6 +2,7 @@
 import json
 import math
 import struct
+from collections import defaultdict
 from pathlib import Path
 
 TAU = math.tau
@@ -85,12 +86,23 @@ def write_library(models,folder):
     for name,m in models.items():
         vertices=bytearray(); normals=bytearray(); colors=bytearray()
         low=[float("inf")]*3; high=[-float("inf")]*3
+        # Smooth organic forms while keeping joinery, hems and material boundaries crisp.
+        smooth = name.startswith(("hair-", "torso-")) or name in {"face","features","iris","upper-arm","forearm","thigh","shin","tomato"}
+        sums = defaultdict(lambda: [0., 0., 0.])
+        def joint(point, col):
+            return (*[round(v,5) for v in point], col)
+        if smooth:
+            for tri,col in m.tris:
+                area=cross(sub(tri[1],tri[0]),sub(tri[2],tri[0]))
+                for point in tri:
+                    total=sums[joint(point,col)]
+                    for k in range(3): total[k]+=area[k]
         for tri,col in m.tris:
             normal=unit(cross(sub(tri[1],tri[0]),sub(tri[2],tri[0])))
             # glTF vertex colors are linear.
             color=bytes([round((v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4)*255) for v in rgb(col)]+[255])
             for point in tri:
-                vertices.extend(struct.pack("<3f",*point)); normals.extend(struct.pack("<3f",*normal)); colors.extend(color)
+                vertices.extend(struct.pack("<3f",*point)); normals.extend(struct.pack("<3f",*(unit(sums[joint(point,col)]) if smooth else normal))); colors.extend(color)
                 for k,v in enumerate(point):
                     low[k]=min(low[k],v); high[k]=max(high[k],v)
         count=len(vertices)//12

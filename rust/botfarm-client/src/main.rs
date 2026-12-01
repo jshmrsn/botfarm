@@ -4,12 +4,13 @@ mod network;
 #[cfg(target_arch = "wasm32")]
 #[path = "network_web.rs"]
 mod network;
+mod scene;
+mod wardrobe;
 
 use bevy::{
     asset::AssetPlugin,
     prelude::*,
     render::view::screenshot::{Screenshot, save_to_disk},
-    sprite::{Anchor, SpriteImageMode},
     window::PrimaryWindow,
 };
 use bevy_egui::{
@@ -19,6 +20,7 @@ use bevy_egui::{
 use botfarm_protocol::{self as protocol, *};
 use network::{NetworkClient, NetworkEvent};
 use rand::Rng;
+use scene::{WorldCamera, game_point, ground_point, scene_point};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -41,17 +43,13 @@ fn main() {
                 }),
         )
         .add_plugins(EguiPlugin::default())
-        .add_systems(Startup, setup)
+        .add_plugins(scene::FarmScenePlugin)
+        .add_systems(Startup, configure_screenshot)
         .add_systems(
             Update,
             (
                 advance_time,
                 receive_network,
-                sync_world.after(receive_network),
-                animate_world.after(sync_world),
-                animate_character_layers.after(animate_world),
-                update_world_decorations.after(animate_world),
-                update_fog.after(animate_world),
                 game_input.run_if(not(egui_wants_any_pointer_input)),
                 action_keyboard_input.run_if(not(egui_wants_any_keyboard_input)),
                 camera_controls
@@ -162,6 +160,7 @@ fn primary_window() -> Window {
 struct AppModel {
     network: NetworkClient,
     exchange: exchange::ExchangeUi,
+    studio: Option<wardrobe::Studio>,
     join_code: String,
     identity: Identity,
     authentication_required: Option<bool>,
@@ -223,6 +222,7 @@ impl AppModel {
         Self {
             network,
             exchange: Default::default(),
+            studio: None,
             join_code: String::new(),
             identity,
             authentication_required: None,
@@ -322,17 +322,6 @@ impl AppModel {
             })
     }
 
-    fn sprite_config(&self, key: &str) -> Option<&SpriteConfig> {
-        self.snapshot
-            .as_ref()?
-            .configs
-            .iter()
-            .find_map(|config| match config {
-                Config::SpriteConfig(sprite) if sprite.key == key => Some(sprite),
-                _ => None,
-            })
-    }
-
     fn perspective_entity(&self) -> Option<&EntityData> {
         let state = self.client_state();
         if state.is_some_and(|state| {
@@ -387,6 +376,7 @@ impl AppModel {
 
     fn clear_simulation_state(&mut self) {
         self.exchange = Default::default();
+        self.studio = None;
         self.deleted_entities.extend(self.entities.keys().cloned());
         self.snapshot = None;
         self.entities.clear();
@@ -413,14 +403,6 @@ impl AppModel {
         self.network.refresh(self.identity.user_secret.clone());
     }
 }
-
-#[derive(Component)]
-struct NetworkEntity {
-    id: EntityId,
-}
-
-#[derive(Component)]
-struct WorldCamera;
 
 #[derive(Resource)]
 struct QaScreenshot {
@@ -467,101 +449,7 @@ impl PointerGesture {
     }
 }
 
-#[derive(Resource)]
-struct VisualAssets {
-    atlas: Handle<TextureAtlasLayout>,
-    grass: Handle<Image>,
-    fog: Handle<Image>,
-    ring: Handle<Image>,
-    shadow: Handle<Image>,
-}
-
-#[derive(Component)]
-struct CharacterLayer {
-    owner: EntityId,
-}
-
-#[derive(Component)]
-struct SelectionRing {
-    owner: EntityId,
-}
-
-#[derive(Component)]
-struct ItemLabel {
-    owner: EntityId,
-}
-
-#[derive(Component)]
-struct FogCenter;
-
-#[derive(Component, Clone, Copy)]
-enum FogSide {
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-fn setup(
-    mut commands: Commands,
-    assets: Res<AssetServer>,
-    mut atlas_layouts: ResMut<Assets<TextureAtlasLayout>>,
-) {
-    let atlas = atlas_layouts.add(TextureAtlasLayout::from_grid(
-        UVec2::splat(64),
-        13,
-        21,
-        None,
-        None,
-    ));
-    let visuals = VisualAssets {
-        atlas,
-        grass: assets.load("environment/grass1.png"),
-        fog: assets.load("misc/fog-of-war.png"),
-        ring: assets.load("misc/ring.png"),
-        shadow: assets.load("misc/character-shadow.png"),
-    };
-    commands.spawn((
-        Camera2d,
-        Projection::Orthographic(OrthographicProjection {
-            scale: 1.25,
-            ..OrthographicProjection::default_2d()
-        }),
-        Transform::from_xyz(2500.0, -2500.0, 1000.0),
-        WorldCamera,
-    ));
-    commands.spawn((
-        Sprite {
-            image: visuals.grass.clone(),
-            custom_size: Some(bevy::math::Vec2::splat(12_000.0)),
-            image_mode: SpriteImageMode::Tiled {
-                tile_x: true,
-                tile_y: true,
-                stretch_value: 1.0,
-            },
-            ..default()
-        },
-        Transform::from_xyz(2048.0, -2048.0, -100.0),
-    ));
-    commands.spawn((
-        Sprite {
-            image: visuals.fog.clone(),
-            color: Color::srgba(1.0, 1.0, 1.0, 0.52),
-            ..default()
-        },
-        Transform::from_xyz(0.0, 0.0, 20.0),
-        Visibility::Hidden,
-        FogCenter,
-    ));
-    for side in [FogSide::Left, FogSide::Right, FogSide::Top, FogSide::Bottom] {
-        commands.spawn((
-            Sprite::from_color(Color::srgba(0.02, 0.045, 0.0, 0.52), bevy::math::Vec2::ONE),
-            Transform::from_xyz(0.0, 0.0, 20.0),
-            Visibility::Hidden,
-            side,
-        ));
-    }
-    commands.insert_resource(visuals);
+fn configure_screenshot(mut commands: Commands) {
     if let Ok(path) = std::env::var("BOTFARM_SCREENSHOT_PATH") {
         commands.insert_resource(QaScreenshot {
             path,
@@ -656,6 +544,7 @@ fn receive_network(mut model: ResMut<AppModel>) {
                     && let Ok(selector) = std::env::var("BOTFARM_AUTO_INSPECT")
                 {
                     match selector.as_str() {
+                        "wardrobe" => wardrobe::open(&mut model),
                         "exchange/farmstead" => model.exchange.visit(None),
                         "exchange/freight" => model.exchange.open_freight_yard(),
                         _ => {
@@ -733,658 +622,6 @@ fn receive_network(mut model: ResMut<AppModel>) {
 fn advance_time(time: Res<Time>, mut model: ResMut<AppModel>) {
     if let Some(snapshot) = &mut model.snapshot {
         snapshot.simulation_time += time.delta_secs_f64();
-    }
-}
-
-fn animate_world(
-    mut model: ResMut<AppModel>,
-    mut entities: Query<(
-        &NetworkEntity,
-        &mut Transform,
-        &mut Visibility,
-        Option<&mut Sprite>,
-    )>,
-    mut camera: Query<&mut Transform, (With<WorldCamera>, Without<NetworkEntity>)>,
-) {
-    let simulation_time = model.simulation_time();
-    let spectating = model.client_state().is_some_and(|state| {
-        state.should_spectate_by_default && state.perspective_entity_id_override.is_none()
-    });
-    let perspective_position = model
-        .perspective_entity()
-        .and_then(|entity| entity.position(simulation_time));
-    let character_positions = model
-        .entities
-        .values()
-        .filter(|entity| component_character(entity).is_some())
-        .filter_map(|entity| entity.position(simulation_time))
-        .collect::<Vec<_>>();
-    if let Some(position) = model.pending_camera_center.take()
-        && let Ok(mut transform) = camera.single_mut()
-    {
-        transform.translation.x = position.x;
-        transform.translation.y = -position.y;
-    } else if let Some(snapshot) = &model.snapshot
-        && model.last_centered_simulation.as_ref() != Some(&snapshot.simulation_id)
-        && let Some(position) = perspective_position
-        && let Ok(mut transform) = camera.single_mut()
-    {
-        transform.translation.x = position.x;
-        transform.translation.y = -position.y;
-        model.last_centered_simulation = Some(snapshot.simulation_id.clone());
-    }
-    for (network, mut transform, mut visibility, sprite) in &mut entities {
-        let Some(data) = model.entities.get(&network.id) else {
-            continue;
-        };
-        let Some(position) = data.position(simulation_time) else {
-            continue;
-        };
-        let sprite_config = component_item(data)
-            .and_then(|item| model.item_config(&item.item_config_key))
-            .and_then(|item| model.sprite_config(&item.sprite_config_key));
-        let offset = sprite_config
-            .map(|sprite| sprite.base_offset)
-            .unwrap_or(protocol::Vec2::ZERO);
-        transform.translation.x = position.x + offset.x;
-        transform.translation.y = -position.y - offset.y;
-        transform.translation.z = position.y / 1000.0
-            + sprite_config.map_or(0.0, |sprite| sprite.depth_offset / 10_000.0);
-        if let Some(mut sprite) = sprite {
-            let overlaps_character = component_item(data)
-                .and_then(|item| model.item_config(&item.item_config_key))
-                .and_then(|item| item.collision_config.as_ref())
-                .is_some_and(|collision| {
-                    collision.overlap_height > 0.0
-                        && character_positions
-                            .iter()
-                            .any(|character| character.distance(position) < 75.0)
-                });
-            sprite.color = if overlaps_character {
-                Color::srgba(1.0, 1.0, 1.0, 0.70)
-            } else {
-                Color::WHITE
-            };
-        }
-        *visibility = if spectating || !component_fog(data).is_some_and(|fog| fog.is_stale) {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
-}
-
-fn sync_world(
-    mut commands: Commands,
-    mut model: ResMut<AppModel>,
-    existing: Query<(Entity, &NetworkEntity)>,
-    assets: Res<AssetServer>,
-    visuals: Res<VisualAssets>,
-) {
-    let by_id: HashMap<_, _> = existing
-        .iter()
-        .map(|(entity, network)| (network.id.clone(), entity))
-        .collect();
-    for id in std::mem::take(&mut model.deleted_entities) {
-        if let Some(entity) = by_id.get(&id) {
-            commands.entity(*entity).despawn();
-        }
-    }
-    let dirty: Vec<_> = model.dirty_entities.drain().collect();
-    for id in dirty {
-        if let Some(entity) = by_id.get(&id) {
-            commands.entity(*entity).despawn();
-        }
-        let Some(data) = model.entities.get(&id) else {
-            continue;
-        };
-        let Some(position) = data.position(model.simulation_time()) else {
-            continue;
-        };
-        if let Some(item) = component_item(data) {
-            let Some(config) = model.item_config(&item.item_config_key) else {
-                continue;
-            };
-            let sprite_config = model.sprite_config(&config.sprite_config_key);
-            let path = sprite_config
-                .map(|v| v.texture_url.trim_start_matches("/assets/"))
-                .unwrap_or("misc/circle.png");
-            let scale = sprite_config.map(|v| v.base_scale.x).unwrap_or(0.25);
-            let offset = sprite_config
-                .map(|v| v.base_offset)
-                .unwrap_or(protocol::Vec2::ZERO);
-            let root = commands
-                .spawn((
-                    Sprite::from_image(assets.load(path.to_string())),
-                    Transform::from_xyz(
-                        position.x + offset.x,
-                        -position.y - offset.y,
-                        position.y / 1000.0,
-                    )
-                    .with_scale(Vec3::splat(scale)),
-                    NetworkEntity { id: id.clone() },
-                ))
-                .id();
-            commands.entity(root).with_children(|parent| {
-                if let Some(farm) = data.farm() {
-                    spawn_farm_stall(parent, farm, &assets, scale);
-                }
-                parent.spawn((
-                    Sprite {
-                        image: visuals.ring.clone(),
-                        color: Color::srgba(1.0, 1.0, 1.0, 0.92),
-                        ..default()
-                    },
-                    Transform::from_xyz(-offset.x / scale, offset.y / scale, 12.0 / scale)
-                        .with_scale(Vec3::splat(0.20 / scale)),
-                    Visibility::Hidden,
-                    SelectionRing { owner: id.clone() },
-                ));
-                parent.spawn((
-                    Text2d::new(format!(
-                        "{}{}",
-                        data.farm()
-                            .map_or(config.name.as_str(), |f| f.name.as_str()),
-                        if item.amount > 1 {
-                            format!(" (x{})", item.amount)
-                        } else {
-                            String::new()
-                        }
-                    )),
-                    TextFont {
-                        font_size: 18.0 / scale,
-                        ..default()
-                    },
-                    TextColor(Color::WHITE),
-                    TextLayout::new_with_justify(Justify::Center),
-                    Anchor::TOP_CENTER,
-                    Transform::from_xyz(
-                        -offset.x / scale,
-                        if data.farm().is_some() {
-                            -89.0 / scale
-                        } else {
-                            -30.0 / scale
-                        },
-                        30.0 / scale,
-                    ),
-                    Visibility::Hidden,
-                    ItemLabel { owner: id.clone() },
-                ));
-            });
-        } else if let Some(load) = data.freight() {
-            let wood = Color::srgb(0.42, 0.22, 0.12);
-            let cargo = match load.product {
-                farm::Produce::Tomatoes => Color::srgb(0.81, 0.28, 0.17),
-                farm::Produce::Basil => Color::srgb(0.34, 0.52, 0.20),
-                farm::Produce::Preserves => Color::srgb(0.85, 0.56, 0.19),
-            };
-            commands
-                .spawn((
-                    Transform::from_xyz(position.x, -position.y, position.y / 1000.),
-                    Visibility::Inherited,
-                    NetworkEntity { id: id.clone() },
-                ))
-                .with_children(|p| {
-                    for (x, y, w, h, color, z) in [
-                        (16., 2., 14., 3., wood, 0.),
-                        (0., 5., 32., 13., wood, 0.),
-                        (-8., 12., 10., 10., cargo, 0.01),
-                        (4., 12., 10., 10., cargo, 0.01),
-                        (0., 7., 35., 3., Color::srgb(0.85, 0.65, 0.34), 0.02),
-                    ] {
-                        p.spawn((
-                            Sprite::from_color(color, bevy::math::Vec2::new(w, h)),
-                            Transform::from_xyz(x, y, z),
-                        ));
-                    }
-                    for x in [-10., 10.] {
-                        p.spawn((
-                            Sprite {
-                                image: assets.load("misc/circle.png"),
-                                custom_size: Some(bevy::math::Vec2::splat(11.)),
-                                color: Color::srgb(0.17, 0.16, 0.12),
-                                ..default()
-                            },
-                            Transform::from_xyz(x, -2., 0.03),
-                        ));
-                    }
-                });
-        } else if let Some(character) = component_character(data) {
-            let is_agent = component_agent(data).is_some();
-            let equipped = component_inventory(data)
-                .and_then(|inventory| inventory.item_stacks.iter().find(|stack| stack.is_equipped))
-                .map(|stack| stack.item_config_key.as_str());
-            let root = commands
-                .spawn((
-                    Transform::from_xyz(position.x, -position.y, position.y / 1000.0),
-                    Visibility::Inherited,
-                    NetworkEntity { id: id.clone() },
-                ))
-                .id();
-            let layers = character_layer_paths(&character.body_selections, equipped);
-            commands.entity(root).with_children(|parent| {
-                parent.spawn((
-                    Sprite {
-                        image: visuals.ring.clone(),
-                        color: Color::srgba(1.0, 1.0, 1.0, 0.95),
-                        ..default()
-                    },
-                    Transform::from_xyz(0.0, 0.0, 12.0).with_scale(Vec3::splat(0.20)),
-                    Visibility::Hidden,
-                    SelectionRing { owner: id.clone() },
-                ));
-                parent.spawn((
-                    Sprite {
-                        image: visuals.shadow.clone(),
-                        color: Color::srgba(1.0, 1.0, 1.0, 0.45),
-                        ..default()
-                    },
-                    Transform::from_xyz(-2.0, -10.0, -0.01).with_scale(Vec3::new(0.45, 0.35, 1.0)),
-                ));
-                for (path, layer_depth) in layers {
-                    parent.spawn((
-                        Sprite {
-                            image: assets.load(path),
-                            texture_atlas: Some(TextureAtlas {
-                                layout: visuals.atlas.clone(),
-                                index: 10 * 13,
-                            }),
-                            ..default()
-                        },
-                        Transform::from_xyz(0.0, 20.0, layer_depth * 0.0001)
-                            .with_scale(Vec3::splat(1.2)),
-                        CharacterLayer { owner: id.clone() },
-                    ));
-                }
-                let label = format!(
-                    "{}{}{}",
-                    character.facial_expression_emoji.as_deref().unwrap_or(""),
-                    if character.facial_expression_emoji.is_some() {
-                        " "
-                    } else {
-                        ""
-                    },
-                    if is_agent {
-                        format!("{}\n<Agent>", character.name)
-                    } else {
-                        character.name.clone()
-                    }
-                );
-                parent.spawn((
-                    Text2d::new(label),
-                    TextFont {
-                        font_size: 18.0,
-                        ..default()
-                    },
-                    TextColor(if is_agent {
-                        Color::WHITE
-                    } else {
-                        Color::srgb(0.96, 0.82, 0.42)
-                    }),
-                    TextLayout::new_with_justify(Justify::Center),
-                    Anchor::TOP_CENTER,
-                    Transform::from_xyz(0.0, -24.0, 30.0),
-                ));
-            });
-        }
-    }
-}
-
-fn variant_path(value: &str) -> String {
-    value.replace(' ', "_")
-}
-
-fn character_layer_paths(
-    body: &CharacterBodySelections,
-    equipped: Option<&str>,
-) -> Vec<(String, f32)> {
-    let category = if body.body_type == "female" {
-        "female"
-    } else {
-        "male"
-    };
-    let skin = variant_path(&body.skin_color);
-    let mut layers = vec![(
-        format!(
-            "liberated-pixel-cup-characters/spritesheets/body/bodies/{category}/universal/{skin}.png"
-        ),
-        10.0,
-    )];
-    layers.push((
-        "liberated-pixel-cup-characters/spritesheets/legs/pantaloons/male/white.png".into(),
-        20.0,
-    ));
-    layers.push((
-        "liberated-pixel-cup-characters/spritesheets/torso/clothes/sleeveless_laced/male/white.png"
-            .into(),
-        35.0,
-    ));
-    let head_folder = if body.head.as_deref() == Some("heads_human_female") {
-        "human_female"
-    } else {
-        "human_male"
-    };
-    layers.push((
-        format!("liberated-pixel-cup-characters/spritesheets/head/heads/{head_folder}/universal/{skin}.png"),
-        100.0,
-    ));
-    if body.nose.is_some() {
-        layers.push((
-            format!("liberated-pixel-cup-characters/spritesheets/head/nose/straight/{skin}.png"),
-            105.0,
-        ));
-    }
-    if let Some(eyes) = &body.eyes {
-        layers.push((
-            format!(
-                "liberated-pixel-cup-characters/spritesheets/eyes/male/{}.png",
-                variant_path(&eyes.variant)
-            ),
-            106.0,
-        ));
-    }
-    if body.wrinkles.is_some() {
-        layers.push((
-            format!("liberated-pixel-cup-characters/spritesheets/head/wrinkles/{skin}.png"),
-            102.0,
-        ));
-    }
-    if let Some(hair) = &body.hair {
-        let hair_folder = hair.key.strip_prefix("hair_").unwrap_or(&hair.key);
-        layers.push((
-            format!(
-                "liberated-pixel-cup-characters/spritesheets/hair/{hair_folder}/{category}/{}.png",
-                variant_path(&hair.variant)
-            ),
-            120.0,
-        ));
-    }
-    match equipped {
-        Some("axe") => {
-            layers.push((
-                "liberated-pixel-cup-characters/spritesheets/weapon/blunt/waraxe/behind/waraxe.png"
-                    .into(),
-                9.0,
-            ));
-            layers.push((
-                "liberated-pixel-cup-characters/spritesheets/weapon/blunt/waraxe/waraxe.png".into(),
-                140.0,
-            ));
-        }
-        Some("hoe") => {
-            layers.push((
-                "liberated-pixel-cup-characters/spritesheets/tools/thrust/background/hoe.png"
-                    .into(),
-                9.0,
-            ));
-            layers.push((
-                "liberated-pixel-cup-characters/spritesheets/tools/thrust/foreground/hoe.png"
-                    .into(),
-                150.0,
-            ));
-        }
-        Some("pickaxe") => {
-            layers.push((
-                "liberated-pixel-cup-characters/spritesheets/tools/smash/universal/behind/pickaxe.png".into(),
-                9.0,
-            ));
-            layers.push((
-                "liberated-pixel-cup-characters/spritesheets/tools/smash/universal/pickaxe.png"
-                    .into(),
-                140.0,
-            ));
-        }
-        _ => {}
-    }
-    layers
-}
-
-fn animate_character_layers(
-    model: Res<AppModel>,
-    mut layers: Query<(&CharacterLayer, &mut Sprite)>,
-) {
-    let time = model.simulation_time();
-    for (layer, mut sprite) in &mut layers {
-        let Some(entity) = model.entities.get(&layer.owner) else {
-            continue;
-        };
-        let Some(character) = component_character(entity) else {
-            continue;
-        };
-        let (row, frame) = character_animation(entity, character, &model, time);
-        if let Some(atlas) = &mut sprite.texture_atlas {
-            atlas.index = row * 13 + frame;
-        }
-    }
-}
-
-fn character_animation(
-    entity: &EntityData,
-    character: &CharacterComponentData,
-    model: &AppModel,
-    time: f64,
-) -> (usize, usize) {
-    let position = entity
-        .components
-        .iter()
-        .find_map(|component| match component {
-            protocol::Component::PositionComponentData(value) => Some(value),
-            _ => None,
-        });
-    let mut direction = (0.0, 1.0);
-    let mut moving = false;
-    if let Some(position) = position
-        && let (Some(first), Some(last)) = (
-            position.position_animation.key_frames.first(),
-            position.position_animation.key_frames.last(),
-        )
-    {
-        direction = (last.value.x - first.value.x, last.value.y - first.value.y);
-        moving = first.value.distance(last.value) > 0.1 && time < last.time;
-    }
-    if let Some(action) = &character.performed_action
-        && time <= action.started_at_simulation_time + action.duration
-    {
-        if let Some(target) = action
-            .target_entity_id
-            .as_ref()
-            .and_then(|id| model.entities.get(id))
-            .and_then(|target| target.position(time))
-            && let Some(here) = entity.position(time)
-        {
-            direction = (target.x - here.x, target.y - here.y);
-        }
-        let direction_index = direction_index(direction);
-        let (base_row, frames, fps) = match action.action_type {
-            ActionType::UseToolToDamageEntity | ActionType::UseToolToKillEntity => (12, 6, 15.0),
-            ActionType::UseEquippedTool => (4, 8, 10.0),
-            _ => (20, 3, 20.0),
-        };
-        let elapsed = (time - action.started_at_simulation_time).max(0.0);
-        return (
-            if base_row == 20 {
-                20
-            } else {
-                base_row + direction_index
-            },
-            ((elapsed * fps) as usize).min(frames - 1),
-        );
-    }
-    let dir = direction_index(direction);
-    let row = 8 + dir;
-    let frame = if moving {
-        (time * 10.0) as usize % 9
-    } else {
-        0
-    };
-    (row, frame)
-}
-
-fn direction_index((x, y): (f32, f32)) -> usize {
-    if x.abs() > y.abs() - 0.01 {
-        if x < 0.0 { 1 } else { 3 }
-    } else if y < 0.0 {
-        0
-    } else {
-        2
-    }
-}
-
-fn spawn_farm_stall(
-    parent: &mut ChildSpawnerCommands,
-    farm: &farm::Farmstead,
-    assets: &AssetServer,
-    scale: f32,
-) {
-    let garden = farm.specialty == farm::Specialty::MarketGarden;
-    let awning = if garden {
-        Color::srgb(0.39, 0.53, 0.24)
-    } else {
-        Color::srgb(0.68, 0.31, 0.21)
-    };
-    let cream = Color::srgb(0.96, 0.87, 0.65);
-    let timber = Color::srgb(0.40, 0.23, 0.12);
-    parent
-        .spawn((
-            Transform::from_xyz(-78. / scale, -50. / scale, 0.18 / scale)
-                .with_scale(Vec3::splat(1. / scale)),
-            Visibility::Inherited,
-        ))
-        .with_children(|stall| {
-            let mut plank = |x, y, z, w, h, color| {
-                stall.spawn((
-                    Sprite::from_color(color, bevy::math::Vec2::new(w, h)),
-                    Transform::from_xyz(x, y, z),
-                ));
-            };
-            for x in [-22., 22.] {
-                plank(x, 0., 0., 4., 40., timber);
-            }
-            plank(0., -10., 0.01, 50., 11., timber);
-            plank(0., -5., 0.02, 54., 4., cream);
-            for i in 0..7 {
-                plank(
-                    (i - 3) as f32 * 8.,
-                    17.,
-                    0.03,
-                    8.,
-                    11.,
-                    if i % 2 == 0 { awning } else { cream },
-                );
-            }
-            if garden {
-                for x in [-13., -1., 11.] {
-                    stall.spawn((
-                        Sprite {
-                            image: assets.load("items/tomato/tomato.png"),
-                            custom_size: Some(bevy::math::Vec2::splat(12.)),
-                            ..default()
-                        },
-                        Transform::from_xyz(x, 1., 0.04),
-                    ));
-                }
-            } else {
-                for x in [-12., 0., 12.] {
-                    plank(x, 1., 0.04, 8., 11., awning);
-                    plank(x, 2., 0.05, 7., 4., cream);
-                    plank(x, 7., 0.05, 9., 2., timber);
-                }
-            }
-        });
-}
-
-fn update_world_decorations(
-    model: Res<AppModel>,
-    mut rings: Query<(&SelectionRing, &mut Visibility), Without<ItemLabel>>,
-    mut labels: Query<(&ItemLabel, &mut Visibility), Without<SelectionRing>>,
-) {
-    let auto_target = auto_action(&model).and_then(|action| action.target_id().map(str::to_owned));
-    for (ring, mut visibility) in &mut rings {
-        *visibility = if model.selected_entity.as_ref() == Some(&ring.owner)
-            || auto_target.as_ref() == Some(&ring.owner)
-        {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
-    for (label, mut visibility) in &mut labels {
-        *visibility = if model.selected_entity.as_ref() == Some(&label.owner)
-            || auto_target.as_ref() == Some(&label.owner)
-            || model
-                .entities
-                .get(&label.owner)
-                .is_some_and(|e| e.farm().is_some())
-        {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
-}
-
-type FogCenterQuery<'world, 'state> = Query<
-    'world,
-    'state,
-    (&'static mut Transform, &'static mut Visibility),
-    (With<FogCenter>, Without<FogSide>),
->;
-
-fn update_fog(
-    model: Res<AppModel>,
-    mut center: FogCenterQuery,
-    mut sides: Query<(&FogSide, &mut Transform, &mut Visibility), Without<FogCenter>>,
-) {
-    let Some(perspective) = model.perspective_entity() else {
-        for (_, mut visibility) in &mut center {
-            *visibility = Visibility::Hidden;
-        }
-        for (_, _, mut visibility) in &mut sides {
-            *visibility = Visibility::Hidden;
-        }
-        return;
-    };
-    let Some(position) = perspective.position(model.simulation_time()) else {
-        return;
-    };
-    let radius = component_character(perspective).map_or(750.0, |value| value.observation_radius);
-    if let Ok((mut transform, mut visibility)) = center.single_mut() {
-        transform.translation = Vec3::new(position.x, -position.y, 20.0);
-        transform.scale = Vec3::splat(radius / 512.0);
-        *visibility = Visibility::Inherited;
-    }
-    let outer = radius * 2.0;
-    let extent = 10_000.0;
-    for (side, mut transform, mut visibility) in &mut sides {
-        let (x, y, width, height) = match side {
-            FogSide::Left => (
-                position.x - outer - extent * 0.5,
-                -position.y,
-                extent,
-                extent * 2.0,
-            ),
-            FogSide::Right => (
-                position.x + outer + extent * 0.5,
-                -position.y,
-                extent,
-                extent * 2.0,
-            ),
-            FogSide::Top => (
-                position.x,
-                -position.y + outer + extent * 0.5,
-                outer * 2.0,
-                extent,
-            ),
-            FogSide::Bottom => (
-                position.x,
-                -position.y - outer - extent * 0.5,
-                outer * 2.0,
-                extent,
-            ),
-        };
-        transform.translation = Vec3::new(x, y, 20.0);
-        transform.scale = Vec3::new(width, height, 1.0);
-        *visibility = Visibility::Inherited;
     }
 }
 
@@ -1576,7 +813,7 @@ fn game_input(
     mut gesture: ResMut<PointerGesture>,
     mut model: ResMut<AppModel>,
 ) {
-    if model.snapshot.is_none() || model.exchange.open {
+    if model.snapshot.is_none() || model.exchange.open || model.studio.is_some() {
         *gesture = PointerGesture::default();
         return;
     }
@@ -1591,7 +828,7 @@ fn game_input(
     let Some(cursor) = window.cursor_position() else {
         return;
     };
-    let Ok((camera, global_transform, mut transform, projection)) = cameras.single_mut() else {
+    let Ok((camera, global_transform, mut transform, _)) = cameras.single_mut() else {
         return;
     };
 
@@ -1601,9 +838,12 @@ fn game_input(
     }
     if primary_held {
         if let Some(delta) = gesture.update(cursor) {
-            let scale = orthographic_scale(projection);
-            transform.translation.x -= delta.x * scale;
-            transform.translation.y += delta.y * scale;
+            if let (Some(before), Some(after)) = (
+                ground_point(camera, global_transform, cursor - delta),
+                ground_point(camera, global_transform, cursor),
+            ) {
+                transform.translation += before - after;
+            }
         }
         return;
     }
@@ -1612,24 +852,11 @@ fn game_input(
     if !primary_click && !select_released {
         return;
     }
-    let Ok(world) = camera.viewport_to_world_2d(global_transform, cursor) else {
+    let Some(world) = ground_point(camera, global_transform, cursor) else {
         return;
     };
-    let point = protocol::Vec2::new(world.x, -world.y);
-    let mut nearby = model
-        .entities
-        .values()
-        .filter_map(|entity| {
-            entity
-                .position(model.simulation_time())
-                .map(|position| (entity.entity_id.clone(), position.distance(point)))
-        })
-        .filter(|(_, distance)| *distance < 105.0)
-        .collect::<Vec<_>>();
-    nearby.sort_by(|a, b| {
-        a.1.total_cmp(&b.1)
-            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
-    });
+    let point = game_point(world);
+    let nearby = scene::pick_entities(&model, camera, global_transform, cursor);
     if select_released {
         let selected_index = model
             .selected_entity
@@ -1647,6 +874,12 @@ fn game_input(
 }
 
 fn action_keyboard_input(keys: Res<ButtonInput<KeyCode>>, mut model: ResMut<AppModel>) {
+    if model.studio.is_some() {
+        if keys.just_pressed(KeyCode::Escape) {
+            model.studio = None;
+        }
+        return;
+    }
     if model.exchange.open {
         if keys.just_pressed(KeyCode::Escape) {
             model.exchange.open = false;
@@ -1671,7 +904,7 @@ fn camera_controls(
     mut wheel: MessageReader<bevy::input::mouse::MouseWheel>,
     mut camera: Query<(&mut Transform, &mut Projection), With<WorldCamera>>,
 ) {
-    if model.exchange.open {
+    if model.exchange.open || model.studio.is_some() {
         wheel.clear();
         return;
     }
@@ -1695,17 +928,14 @@ fn camera_controls(
         return;
     };
     let camera_scale = orthographic.scale;
-    transform.translation +=
-        (direction.normalize_or_zero() * 600.0 * time.delta_secs() * camera_scale).extend(0.0);
+    let forward = (transform.forward().as_vec3() * Vec3::new(1., 0., 1.)).normalize_or_zero();
+    let right = transform.right().as_vec3();
+    transform.translation += (right * direction.x + forward * direction.y).normalize_or_zero()
+        * 12.
+        * time.delta_secs()
+        * camera_scale;
     for event in wheel.read() {
         orthographic.scale = zoom_scale(orthographic.scale, event.y);
-    }
-}
-
-fn orthographic_scale(projection: &Projection) -> f32 {
-    match projection {
-        Projection::Orthographic(projection) => projection.scale,
-        _ => 1.0,
     }
 }
 
@@ -1727,7 +957,12 @@ fn ui(
         simulation_picker(ctx, &mut model);
         return;
     }
+    if model.studio.is_some() {
+        wardrobe::panel(ctx, &mut model);
+        return;
+    }
     if let Ok((camera, transform)) = camera.single() {
+        scene::labels(ctx, camera, transform, &model);
         speech_bubbles(ctx, camera, transform, &model);
     }
     if model.exchange.open {
@@ -1767,20 +1002,37 @@ fn load_ui_textures(
             }
         }
     }
-    for entity in model.entities.values() {
-        if let Some(character) = component_character(entity) {
-            let (head, hair) = profile_paths(character);
-            paths.insert(head);
-            if let Some(hair) = hair {
-                paths.insert(hair);
-            }
-        }
+    for layer in [
+        "face",
+        "features",
+        "iris",
+        "hair-crop",
+        "hair-sweep",
+        "hair-bun",
+        "hair-curls",
+        "hair-crop-tucked",
+        "hair-sweep-tucked",
+        "hair-bun-tucked",
+        "hair-curls-tucked",
+        "hat-straw",
+        "hat-scarf",
+    ] {
+        paths.insert(format!("farm3d/icons/{layer}.png"));
     }
     paths
         .into_iter()
         .map(|path| {
             let id = contexts.add_image(EguiTextureHandle::Strong(
-                assets.load::<Image>(path.clone()),
+                assets.load::<Image>(
+                    if let Some(item) = path
+                        .strip_prefix("items/")
+                        .and_then(|p| p.split('/').next())
+                    {
+                        format!("farm3d/icons/{item}.png")
+                    } else {
+                        path.clone()
+                    },
+                ),
             ));
             (path, id)
         })
@@ -1843,6 +1095,9 @@ fn top_hud(ctx: &egui::Context, model: &mut AppModel, textures: &HashMap<String,
                     .clicked()
                 {
                     model.exchange.open = true;
+                }
+                if model.active_controlled_entity().is_some() && ui.button("Wardrobe").clicked() {
+                    wardrobe::open(model);
                 }
             });
         });
@@ -2346,6 +1601,9 @@ fn inspection_summary(ui: &mut egui::Ui, model: &mut AppModel, entity: &EntityDa
         .map(|perspective| perspective.entity_id.clone());
     ui.horizontal_wrapped(|ui| {
         if is_active_player {
+            if ui.button("Wardrobe").clicked() {
+                wardrobe::open(model);
+            }
             if ui.button("Re-Roll").clicked() {
                 model.network.send("ReRollRequest", json!({}));
             }
@@ -2931,10 +2189,12 @@ fn speech_bubbles(
         if perspective.is_some_and(|(center, radius)| center.distance(position) > radius) {
             continue;
         }
-        let Ok(viewport) = camera.world_to_viewport(
-            camera_transform,
-            bevy::math::Vec3::new(position.x, -position.y + 58.0, 0.0),
-        ) else {
+        let Ok(viewport) =
+            camera.world_to_viewport(camera_transform, scene_point(position) + Vec3::Y * 2.15)
+        else {
+            continue;
+        };
+        let Some(viewport) = scene::overlay_point(ctx, camera, viewport) else {
             continue;
         };
         let alpha = ((age / 0.25).min(1.0) * ((10.0 - age) / 0.25).min(1.0)).clamp(0.0, 1.0);
@@ -2967,32 +2227,6 @@ fn speech_bubbles(
                 ));
             });
     }
-}
-
-fn profile_paths(character: &CharacterComponentData) -> (String, Option<String>) {
-    let body = &character.body_selections;
-    let category = if body.body_type == "female" {
-        "female"
-    } else {
-        "male"
-    };
-    let head = if body.head.as_deref() == Some("heads_human_female") {
-        "human_female"
-    } else {
-        "human_male"
-    };
-    let skin = variant_path(&body.skin_color);
-    let head_path = format!(
-        "liberated-pixel-cup-characters/profile-icons/head/heads/{head}/universal/{skin}.png"
-    );
-    let hair_path = body.hair.as_ref().map(|hair| {
-        let folder = hair.key.strip_prefix("hair_").unwrap_or(&hair.key);
-        format!(
-            "liberated-pixel-cup-characters/profile-icons/hair/{folder}/{category}/{}.png",
-            variant_path(&hair.variant)
-        )
-    });
-    (head_path, hair_path)
 }
 
 fn profile_button(
@@ -3034,11 +2268,7 @@ fn paint_profile(
     textures: &HashMap<String, egui::TextureId>,
     rect: egui::Rect,
 ) {
-    let (head, hair) = profile_paths(character);
-    paint_path(ui, &head, textures, rect, egui::Color32::WHITE);
-    if let Some(hair) = hair {
-        paint_path(ui, &hair, textures, rect, egui::Color32::WHITE);
-    }
+    wardrobe::portrait(ui, character, textures, rect);
 }
 
 fn item_icon(

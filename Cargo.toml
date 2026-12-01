@@ -20,6 +20,8 @@ axum = { version = "0.8.9", features = ["ws", "macros"] }
 base64 = "0.22"
 bevy = { version = "0.18.1", default-features = false, features = [
     "2d",
+    "bevy_gltf",
+    "bevy_pbr",
     "bevy_asset",
     "bevy_core_pipeline",
     "bevy_log",
