@@ -1,8 +1,11 @@
+mod market;
+
 use super::{AppModel, NetworkClient, component_inventory};
 use bevy_egui::egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, RichText, Stroke, Ui, pos2, vec2,
 };
-use botfarm_protocol::{EntityData, farm::*};
+use botfarm_protocol::{EntityData, farm::*, market::MARKET_ID};
+use std::collections::HashMap;
 
 pub const PINE: Color32 = Color32::from_rgb(34, 73, 56);
 const PAPER: Color32 = Color32::from_rgb(248, 246, 232);
@@ -10,9 +13,17 @@ const CREAM: Color32 = Color32::from_rgb(250, 239, 200);
 const MOSS: Color32 = Color32::from_rgb(92, 113, 62);
 const CLAY: Color32 = Color32::from_rgb(172, 76, 46);
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Farmstead,
+    Freight,
+    Market,
+}
+
 pub struct ExchangeUi {
     pub open: bool,
-    freight_tab: bool,
+    tab: Tab,
     specialty: Specialty,
     name: String,
     destination: String,
@@ -25,7 +36,7 @@ impl Default for ExchangeUi {
     fn default() -> Self {
         Self {
             open: false,
-            freight_tab: false,
+            tab: Tab::Farmstead,
             specialty: Specialty::MarketGarden,
             name: String::new(),
             destination: String::new(),
@@ -39,12 +50,21 @@ impl Default for ExchangeUi {
 impl ExchangeUi {
     pub fn open_freight_yard(&mut self) {
         self.open = true;
-        self.freight_tab = true;
+        self.tab = Tab::Freight;
+    }
+
+    pub fn open_market(&mut self) {
+        self.open = true;
+        self.tab = Tab::Market;
     }
 
     pub fn visit(&mut self, destination: Option<&str>) {
         self.open = true;
-        self.freight_tab = destination.is_some();
+        self.tab = if destination.is_some() {
+            Tab::Freight
+        } else {
+            Tab::Farmstead
+        };
         if let Some(id) = destination {
             self.destination = id.into();
         }
@@ -192,7 +212,11 @@ fn sign(ui: &mut Ui, title: &str, subtitle: &str) {
     );
 }
 
-pub fn show(ctx: &egui::Context, model: &mut AppModel) {
+pub fn show(
+    ctx: &egui::Context,
+    model: &mut AppModel,
+    textures: &HashMap<String, egui::TextureId>,
+) {
     let mut farms: Vec<_> = model
         .entities
         .values()
@@ -223,6 +247,8 @@ pub fn show(ctx: &egui::Context, model: &mut AppModel) {
         })
         .unwrap_or(0u32);
     let code = &model.snapshot.as_ref().unwrap().simulation_id;
+    let book = model.entities.get(MARKET_ID).and_then(EntityData::market);
+    let mut locate_market = false;
     let board = &mut model.exchange;
     let mut locate_wagon = None;
     let screen = ctx.content_rect();
@@ -274,20 +300,44 @@ pub fn show(ctx: &egui::Context, model: &mut AppModel) {
                         Specialty::MarketGarden => "COOPERATIVE  /  MARKET GARDEN",
                         Specialty::HerbKitchen => "COOPERATIVE  /  HERB KITCHEN",
                     });
-                    sign(ui, title, sub);
-                    if let Some((id, farm)) = own {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut board.freight_tab, false, "Farmstead");
-                            ui.selectable_value(&mut board.freight_tab, true, "Freight yard");
+                    if let Some(book) = book.filter(|_| board.tab == Tab::Market) {
+                        market::sign(ui, book, textures);
+                    } else {
+                        sign(ui, title, sub);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut board.tab, Tab::Farmstead, "Farmstead");
+                        if own.is_some() {
+                            ui.selectable_value(&mut board.tab, Tab::Freight, "Freight yard");
+                        }
+                        if book.is_some() {
+                            ui.selectable_value(&mut board.tab, Tab::Market, "Market day");
+                        }
+                        if let Some((_, farm)) = own {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.colored_label(PINE, format!("{} coins", farm.coins));
                                 },
                             );
-                        });
-                        ui.separator();
-                        if board.freight_tab {
+                        }
+                    });
+                    ui.separator();
+                    if let Some(book) = book.filter(|_| board.tab == Tab::Market) {
+                        locate_market = market::panel(
+                            ui,
+                            book,
+                            own,
+                            &farms,
+                            &loads,
+                            now,
+                            board,
+                            &model.network,
+                            playing,
+                        );
+                    } else if let Some((id, farm)) = own {
+                        if board.tab == Tab::Freight {
+                            market::requests(ui, own, &farms, &loads, &model.network, playing);
                             locate_wagon = freight_ui(
                                 ui,
                                 board,
@@ -357,6 +407,11 @@ pub fn show(ctx: &egui::Context, model: &mut AppModel) {
                     }
                 });
         });
+    if locate_market && let Some(stall) = model.entities.get(MARKET_ID) {
+        model.pending_camera_center = stall.position(now);
+        model.selected_entity = Some(MARKET_ID.into());
+        board.open = false;
+    }
     if let Some(source) = locate_wagon
         && let Some(wagon) = model
             .entities
@@ -468,6 +523,7 @@ fn farm_ui(
             });
         }
     }
+    market::training(ui, f, network, playing);
     section(ui, "FARM INVESTMENTS");
     for (name, benefit, bought, upgrade) in [
         (
@@ -529,6 +585,24 @@ fn freight_ui(
         .copied()
         .filter(|(other, _)| *other != id)
         .collect();
+    let outgoing = loads.iter().copied().find(|l| l.source == id);
+    if let Some(load) = outgoing.filter(|l| l.destination == MARKET_ID) {
+        section(ui, "MARKET DELIVERY");
+        route(ui, &farm.name, "Village market", Some(load), now);
+        ui.label(format!(
+            "{} {}   ·   Arrival in {:.0}s",
+            load.units,
+            load.product.label().to_lowercase(),
+            (load.arrival - now).ceil().max(0.)
+        ));
+        if ui.button("View market day").clicked() {
+            board.open_market();
+        }
+        if ui.button("Locate wagon on map").clicked() {
+            return Some(id.into());
+        }
+        return incoming(ui, id, farm, farms, loads, now);
+    }
     if others.is_empty() {
         section(ui, "WAITING FOR A NEIGHBOR");
         ui.label("Copy the invite code above. Once another player founds a farm here, you can send them produce.");
@@ -537,7 +611,6 @@ fn freight_ui(
     if !others.iter().any(|(other, _)| *other == board.destination) {
         board.destination = others[0].0.into();
     }
-    let outgoing = loads.iter().copied().find(|l| l.source == id);
     section(ui, "WAGON ROUTE");
     if let Some(load) = outgoing {
         board.destination.clone_from(&load.destination);
@@ -621,11 +694,26 @@ fn freight_ui(
             }
         });
     }
+    incoming(ui, id, farm, farms, loads, now).or(locate_wagon)
+}
+
+fn incoming(
+    ui: &mut Ui,
+    id: &str,
+    farm: &Farmstead,
+    farms: &[(&str, &Farmstead)],
+    loads: &[&Freight],
+    now: f64,
+) -> Option<String> {
+    let mut locate_wagon = None;
     for load in loads.iter().filter(|l| l.destination == id) {
         section(ui, "INCOMING");
         ui.label(format!(
             "{} → {}   ·   {} {}   ·   {:.0}s",
-            name(&load.source),
+            farms
+                .iter()
+                .find(|(k, _)| *k == load.source)
+                .map_or("Farm", |(_, f)| f.name.as_str()),
             farm.name,
             load.units,
             load.product.label(),
@@ -697,5 +785,13 @@ fn route(ui: &mut Ui, source: &str, dest: &str, load: Option<&Freight>, now: f64
             FontId::proportional(15.),
             PINE,
         );
+    }
+}
+
+pub fn market_icon(complete: bool) -> &'static str {
+    if complete {
+        "farm3d/icons/market-fair.png"
+    } else {
+        "farm3d/icons/market-stocked.png"
     }
 }

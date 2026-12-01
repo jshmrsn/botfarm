@@ -30,8 +30,9 @@ def icon(name,model,human=False):
     img=Image.new("RGBA",(224,224));draw=ImageDraw.Draw(img)
     for _,pts,col in sorted(faces,key=lambda f:f[0]):
         draw.polygon([((x-cx)*scale+112,(y-cy)*scale+112) for x,y in pts],fill=col+(255,))
-    img.resize((80,80),Image.Resampling.LANCZOS).save(icons/(name+".png"))
-for name in ["tree","boulder","stone","wood","house","axe","hoe","pickaxe","farm-plot","tomato","tomato-seeds"]:
+    size=224 if name.startswith("market") else 80
+    img.resize((size,size),Image.Resampling.LANCZOS).save(icons/(name+".png"))
+for name in ["market-stocked","market-fair","tree","boulder","stone","wood","house","axe","hoe","pickaxe","farm-plot","tomato","tomato-seeds"]:
     icon(name,models["oak" if name=="tree" else name])
 for name in [name for name in models if name.startswith(("hat-","hair-")) or name in ("face","features","iris")]:
     icon(name,models[name],True)

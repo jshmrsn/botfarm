@@ -309,7 +309,15 @@ fn visual(e: &EntityData) -> Option<Visual> {
         }));
     }
     let key = component_item(e)?.item_config_key.as_str();
-    let name = if let Some(f) = e.farm() {
+    let name = if let Some(book) = e.market() {
+        if book.complete() {
+            "market-fair"
+        } else if book.deliveries.is_empty() {
+            "market"
+        } else {
+            "market-stocked"
+        }
+    } else if let Some(f) = e.farm() {
         match f.specialty {
             farm::Specialty::MarketGarden => "garden",
             farm::Specialty::HerbKitchen => "kitchen",
@@ -401,7 +409,8 @@ fn sync(
                             t.translation = Vec3::new(-0.45, 0.09, 0.);
                             0.65
                         }
-                        "house" | "garden" | "kitchen" => 2.1,
+                        "house" | "garden" | "kitchen" | "market" | "market-stocked"
+                        | "market-fair" => 2.1,
                         _ => 0.70,
                     };
                     if lib.meshes.contains_key(key) {
@@ -412,7 +421,16 @@ fn sync(
                         ));
                         if matches!(
                             key.as_str(),
-                            "oak" | "orchard" | "fir" | "house" | "garden" | "kitchen" | "boulder"
+                            "oak"
+                                | "orchard"
+                                | "fir"
+                                | "house"
+                                | "garden"
+                                | "kitchen"
+                                | "market"
+                                | "market-stocked"
+                                | "market-fair"
+                                | "boulder"
                         ) {
                             mesh.insert(Occluder {
                                 id: id.clone(),
@@ -894,6 +912,13 @@ pub fn labels(ctx: &egui::Context, camera: &Camera, t: &GlobalTransform, model: 
             } else {
                 c.name.clone()
             }
+        } else if let Some(book) = e.market() {
+            if book.complete() {
+                "Market day!"
+            } else {
+                "Village market"
+            }
+            .into()
         } else if let Some(f) = e.farm() {
             f.name.clone()
         } else if target.as_ref() == Some(&e.entity_id)

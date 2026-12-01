@@ -18,6 +18,16 @@ Join the same Rust simulation with two accounts or guest profiles. One player ca
 
 The farm belongs to your player for the life of that simulation. Returning with the same account or guest profile restores control. To play two guests on one machine, use separate browser profiles, or launch desktop clients with different `BOTFARM_USER_ID` and `BOTFARM_USER_SECRET` pairs.
 
+### Take the village picnic to market
+
+Open **Farm exchange → Market day** to see what the village is buying. For the first picnic, a garden and a kitchen can fill the whole order with one harvest each.
+
+1. Grow a batch on each farm. In **Market day**, the kitchen can request three tomatoes for its preserves. The grower can answer the request with **Send 3 tomatoes** and keep the other three for the market.
+2. When the wagon unloads, the cook can start a batch of preserves. The grower can now ship three fresh tomatoes directly to the picnic from the delivery board. The cook ships three jars from the same board when ready.
+3. Each wagon reserves its crates at departure and earns coins on arrival. When the final crate arrives, every farm that delivered to the market earns a bonus and a ribbon. Use **Locate market on map** to visit the decorated stall.
+4. Spend ribbons under **Farmstead → Market training**. A grower can raise tomato yields, a cook can make more jars per batch, and either can train as a teamster for larger, faster deliveries. Each skill has three ranks costing one, two and three ribbons.
+5. On the completed order, book the next market together. The **Seed swap** asks for raw crops. The **Lantern supper** needs more hauling and two batches of preserves at the starting yield.
+
 ## Chat
 You can send chat messages with the chat input on the bottom center of the screen.  
 These can be seen by all players/agents in the simulation.

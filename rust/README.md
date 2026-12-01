@@ -41,7 +41,7 @@ opens the browser. It requires `trunk` and the
 implementation remains available unchanged as a reference through `./dev.sh
 agent-kotlin`.
 
-For multiplayer farming, create a **No Agents** simulation and use **Farm exchange → Invite** to share its code. Another player can use **Join by code** on the same server. See the [farming guide](../docs/how-to-play.md#farm-together) for the garden-to-kitchen production and shipping loop.
+For multiplayer farming, create a **No Agents** simulation and use **Farm exchange → Invite** to share its code. Another player can use **Join by code** on the same server. See the [farming guide](../docs/how-to-play.md#farm-together) for the garden-to-kitchen shipping, shared market orders and farm training.
 
 The Bevy client loads its 3D scenery, articulated farmer parts and item thumbnails from `client/public/assets/farm3d`. The desktop build reads this directory from the checkout and the web build requests the same files from the server. To rebuild the bundled glTF library and thumbnails, run `python3 scripts/build_farm_art.py` with Pillow installed. Source geometry lives in `scripts/farm_art`.
 
@@ -63,7 +63,7 @@ The Bevy client loads its 3D scenery, articulated farmer parts and item thumbnai
 | `BOTFARM_AGENT_SERVER_ENDPOINT` | `http://127.0.0.1:5002` | Simulation server's `/api/sync` agent service |
 | `BOTFARM_SERVER_URL` | `http://127.0.0.1:5001` | Client HTTP/WebSocket origin |
 | `BOTFARM_AUTO_SIMULATION` | unset | Connect the desktop client directly to a simulation id (useful for local QA) |
-| `BOTFARM_AUTO_INSPECT` | unset | Open an entity by ID or character name, or open `wardrobe`, `exchange/farmstead` or `exchange/freight` after connecting (local QA) |
+| `BOTFARM_AUTO_INSPECT` | unset | Open an entity by ID or character name, or open `wardrobe`, `exchange/farmstead`, `exchange/freight` or `exchange/market` after connecting (local QA) |
 | `BOTFARM_INSPECTOR_DEBUG` | unset | Start the entity inspector with telemetry and raw component data expanded (`1`/`true`) |
 | `BOTFARM_SCREENSHOT_PATH` | unset | Capture the primary game window after three seconds and again on F12 (local visual QA) |
 | `BOTFARM_USER_ID` | saved guest identity | Override the desktop guest profile, for example to run a second farmer locally |

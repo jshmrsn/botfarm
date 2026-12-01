@@ -547,6 +547,7 @@ fn receive_network(mut model: ResMut<AppModel>) {
                         "wardrobe" => wardrobe::open(&mut model),
                         "exchange/farmstead" => model.exchange.visit(None),
                         "exchange/freight" => model.exchange.open_freight_yard(),
+                        "exchange/market" => model.exchange.open_market(),
                         _ => {
                             model.selected_entity = model
                                 .entities
@@ -966,7 +967,7 @@ fn ui(
         speech_bubbles(ctx, camera, transform, &model);
     }
     if model.exchange.open {
-        exchange::show(ctx, &mut model);
+        exchange::show(ctx, &mut model, &ui_textures);
     } else {
         top_hud(ctx, &mut model, &ui_textures);
         side_panels(ctx, &mut model, &ui_textures);
@@ -1016,6 +1017,8 @@ fn load_ui_textures(
         "hair-curls-tucked",
         "hat-straw",
         "hat-scarf",
+        "market-stocked",
+        "market-fair",
     ] {
         paths.insert(format!("farm3d/icons/{layer}.png"));
     }
@@ -1494,6 +1497,11 @@ fn inspection_header(
                 let status = agent.agent_status.as_deref().unwrap_or("Unknown");
                 ui.colored_label(agent_status_color(status), status);
             }
+        } else if let Some(book) = entity.market() {
+            if let Some(texture) = textures.get(exchange::market_icon(book.complete())) {
+                ui.image((*texture, egui::vec2(42., 42.)));
+            }
+            ui.heading("Village market");
         } else if let Some(item) = component_item(entity) {
             if let Some(config) = model.item_config(&item.item_config_key) {
                 item_icon(ui, config, textures, 42.0);
@@ -1527,6 +1535,18 @@ fn inspection_header(
 }
 
 fn inspection_summary(ui: &mut egui::Ui, model: &mut AppModel, entity: &EntityData) {
+    if let Some(book) = entity.market() {
+        ui.strong(book.commission.title());
+        ui.label(if book.complete() {
+            "The villagers are celebrating. Choose the next market order."
+        } else {
+            book.commission.brief()
+        });
+        if ui.button("Open market day").clicked() {
+            model.exchange.open_market();
+        }
+        return;
+    }
     if let Some(farm) = entity.farm() {
         ui.strong(farm.specialty.label());
         ui.label(format!(
@@ -1557,6 +1577,9 @@ fn inspection_summary(ui: &mut egui::Ui, model: &mut AppModel, entity: &EntityDa
     }
     if let Some(wagon) = entity.freight() {
         let farm_name = |id: &str| {
+            if id == botfarm_protocol::market::MARKET_ID {
+                return "Village market";
+            }
             model
                 .entities
                 .get(id)

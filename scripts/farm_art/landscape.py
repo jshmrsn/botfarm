@@ -157,8 +157,69 @@ def house(kind):
             m.rod((2.,.79,.5),(2.,.9,.5),.40,.33,"bd8554")
     return m
 
+def market_stall(stocked, festooned):
+    m=Model()
+    for x in [-1.34,1.34]:
+        for z in [-.73,.73]:
+            m.rod((x,0,z),(x,2.25,z),.075,.069,WOOD)
+            m.box((x,.13,z),(.23,.26,.23),"a99b82")
+    # Scalloped, striped canvas and the exposed timber ridge.
+    for i in range(10):
+        left=-1.60+i*.32; right=left+.322
+        tone="447e73" if i%2==0 else "f4e3ba"
+        for front in [-1,1]:
+            edge=front*1.04
+            points=[(left,2.56,0),(right,2.56,0),(right,2.12,edge),(left,2.12,edge)]
+            if front==1: points.reverse()
+            m.quad(*points,tone)
+            m.box(((left+right)/2,2.04,edge),(.321,.18,.045),tone)
+            m.blob(((left+right)/2,1.965,edge),(.161,.075,.026),tone,8,4)
+    m.rod((-1.63,2.57,0),(1.63,2.57,0),.046,.046,OAK)
+    for i in range(10):
+        x=-1.23+i*.273
+        m.box((x,.52,.70),(.265,.87,.09),shade(OAK,1.+.037*(i%3)))
+    m.box((0,.94,.46),(2.93,.13,.91),WOOD)
+    m.box((0,.99,.47),(3.00,.07,.95),OAK)
+    m.box((0,.61,.77),(1.22,.47,.07),GREEN)
+    for j in [-1,0,1]:
+        x=j*.91
+        m.box((x,1.04,.47),(.75,.11,.62),"a5794e")
+        for z in [.14,.80]: m.box((x,1.16,z),(.82,.18,.045),IVORY)
+        for side in [-1,1]: m.box((x+side*.39,1.16,.47),(.045,.18,.67),OAK)
+        if stocked:
+            for a in range(3):
+                for b in range(2):
+                    px=x+(a-1)*.23; pz=.32+b*.25
+                    if j==-1: m.add(tomato(),(px,1.14,pz),(.68,.68,.68))
+                    elif j==0: m.blob((px,1.28,pz),(.14,.20,.12),GREEN,7,4,a)
+                    else:
+                        m.rod((px,1.11,pz),(px,1.40,pz),.099,.098,CLAY)
+                        m.rod((px,1.26,pz),(px,1.33,pz),.102,.102,IVORY)
+                        m.rod((px,1.39,pz),(px,1.43,pz),.101,.101,BRASS)
+    # A handcart, chalkboard and lantern make the market readable at farm scale.
+    m.box((1.70,.57,.60),(.64,.99,.10),WOOD)
+    m.box((1.70,.59,.665),(.51,.82,.05),"34594e")
+    for y,width in [(.75,.35),(.65,.24),(.48,.30)]: m.box((1.70,y,.696),(width,.026,.015),IVORY)
+    for x in [1.46,1.94]: m.rod((x,0,.49),(x,.94,.58),.035,.035,BARK)
+    for x in [-1.36,1.36]:
+        m.rod((x,1.68,.78),(x,1.94,.78),.018,.018,BARK)
+        m.blob((x,1.62,.78),(.11,.15,.105),"e7ac58",8,5)
+    if festooned:
+        for x in [-1.6,1.6]:
+            m.rod((x,0,.97),(x,2.98,.97),.039,.035,OAK)
+        def cord(x):return 2.67+.27*(x/1.6)**2
+        for i in range(10):
+            x=-1.60+i*.32; end=x+.32
+            m.rod((x,cord(x),.97),(end,cord(end),.97),.015,.015,IVORY,5)
+            corners=[(x+.035,cord(x)-.02,.97),(x+.155,cord(x)-.27,.97),(end-.03,cord(end)-.02,.97)]
+            col=[CLAY,"e5b354","658d7e"][i%3]
+            m.tri(*corners,col); m.tri(*reversed(corners),col)
+    return m
+
 def world_models():
     models={"oak":tree(31),"orchard":tree(73),"fir":tree(55,True),"boulder":rock(8,True),"stone":rock(17,False),"tomato":tomato(),"farm-plot":plot(0),"planted":plot(1)}
+    for name, stocked, festooned in [("market",False,False),("market-stocked",True,False),("market-fair",True,True)]:
+        models[name]=market_stall(stocked,festooned)
     for k in ["axe","pickaxe","hoe"]: models[k]=tool(k)
     for k in ["house","garden","kitchen"]: models[k]=house(k)
     for k in ["tomatoes","basil","preserves"]: models["wagon-"+k]=wagon(k)
