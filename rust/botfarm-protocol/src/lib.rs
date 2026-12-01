@@ -1,4 +1,5 @@
 //! Wire-compatible domain model shared by the Axum server and Bevy client.
+pub mod farm;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -309,6 +310,8 @@ pub struct ActivityStreamComponentData {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Component {
+    Farmstead(farm::Farmstead),
+    Freight(farm::Freight),
     PositionComponentData(PositionComponentData),
     ItemComponentData(ItemComponentData),
     DamageableComponentData(DamageableComponentData),
@@ -327,6 +330,8 @@ pub enum Component {
 impl Component {
     pub fn type_name(&self) -> &'static str {
         match self {
+            Self::Farmstead(_) => "Farmstead",
+            Self::Freight(_) => "Freight",
             Self::PositionComponentData(_) => "PositionComponentData",
             Self::ItemComponentData(_) => "ItemComponentData",
             Self::DamageableComponentData(_) => "DamageableComponentData",

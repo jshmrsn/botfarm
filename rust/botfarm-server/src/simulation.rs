@@ -1,4 +1,5 @@
 use crate::catalog;
+mod farms;
 use botfarm_protocol::*;
 use rand::Rng;
 use serde_json::{Value, json};
@@ -212,6 +213,10 @@ impl Simulation {
             .user_id
             .clone();
         match message.message_type.as_str() {
+            "FarmRequest" => self.farm_action(
+                &user_id,
+                serde_json::from_value(message.data).map_err(|_| "Invalid farm order")?,
+            )?,
             "SpawnRequest" => self.spawn_player_for(&user_id),
             "DespawnRequest" => {
                 if let Some(id) = self.player_id(&user_id) {
@@ -314,7 +319,22 @@ impl Simulation {
     pub fn tick(&mut self, delta: f64) {
         self.simulation_time += delta;
         let mut completed = Vec::new();
+        let mut due_farms = Vec::new();
+        let mut arrivals = Vec::new();
         for entity in self.entities.values() {
+            if entity
+                .farm()
+                .and_then(|farm| farm.batch.as_ref())
+                .is_some_and(|b| b.ready <= self.simulation_time)
+            {
+                due_farms.push(entity.entity_id.clone());
+            }
+            if entity
+                .freight()
+                .is_some_and(|load| load.arrival <= self.simulation_time)
+            {
+                arrivals.push(entity.entity_id.clone());
+            }
             let growth = entity.components.iter().find_map(|c| match c {
                 Component::GrowerComponentData(v) => v.active_growth.as_ref(),
                 _ => None,
@@ -331,6 +351,12 @@ impl Simulation {
         }
         for id in completed {
             self.complete_growth(&id);
+        }
+        for id in due_farms {
+            self.finish_batch(&id);
+        }
+        for id in arrivals {
+            self.deliver_freight(&id);
         }
         let interactions = std::mem::take(&mut self.pending_interactions);
         for pending in interactions {
@@ -2420,6 +2446,89 @@ mod tests {
             "secret".into(),
             false,
         )
+    }
+
+    #[test]
+    fn two_farms_ship_and_process_stock_once_across_reconnect() {
+        use farm::{FarmAction::*, Produce::*, Specialty::*, UPGRADE_COST};
+        let mut sim = simulation();
+        let login = |user: &str| ConnectionRequest {
+            simulation_id: "test".into(),
+            client_id: user.into(),
+            user_id: user.into(),
+            user_secret: "test".into(),
+        };
+        let act = |s: &mut Simulation, user, action| {
+            s.handle_message(
+                user,
+                ClientMessage {
+                    message_type: "FarmRequest".into(),
+                    data: serde_json::to_value(action).unwrap(),
+                    admin_request: None,
+                },
+            )
+        };
+        for (user, specialty) in [("garden", MarketGarden), ("kitchen", HerbKitchen)] {
+            sim.connect(login(user));
+            act(
+                &mut sim,
+                user,
+                Found {
+                    name: user.into(),
+                    specialty,
+                },
+            )
+            .unwrap();
+            act(&mut sim, user, Grow).unwrap();
+            assert!(act(&mut sim, user, Grow).is_err());
+        }
+        let kitchen = sim
+            .entities
+            .values()
+            .find(|e| e.farm().is_some_and(|f| f.owner == "kitchen"))
+            .unwrap()
+            .entity_id
+            .clone();
+        sim.tick(20.0);
+        assert!(act(&mut sim, "kitchen", Cook).is_err());
+        let ship = |units| Dispatch {
+            destination: kitchen.clone(),
+            product: Tomatoes,
+            units,
+        };
+        assert!(act(&mut sim, "garden", ship(5)).is_err());
+        act(&mut sim, "garden", ship(3)).unwrap();
+        assert!(act(&mut sim, "garden", ship(3)).is_err());
+        assert_eq!(sim.entities[&kitchen].farm().unwrap().count(Tomatoes), 0);
+        sim.disconnect("kitchen");
+        sim.tick(1000.0);
+        sim.tick(1.0);
+        sim.connect(login("kitchen"));
+        assert_eq!(sim.entities[&kitchen].farm().unwrap().count(Tomatoes), 3);
+        assert!(act(&mut sim, "garden", Cook).is_err());
+        act(&mut sim, "kitchen", Cook).unwrap();
+        sim.tick(15.0);
+        act(
+            &mut sim,
+            "kitchen",
+            Sell {
+                product: Preserves,
+                units: 3,
+            },
+        )
+        .unwrap();
+        act(&mut sim, "kitchen", UpgradeWagon).unwrap();
+        let farm = sim.entities[&kitchen].farm().unwrap();
+        assert_eq!(
+            (
+                farm.count(Tomatoes),
+                farm.count(Basil),
+                farm.count(Preserves)
+            ),
+            (0, 3, 0)
+        );
+        assert_eq!(farm.capacity(), 8);
+        assert_eq!(farm.coins, 15 - UPGRADE_COST);
     }
 
     #[test]

@@ -458,6 +458,9 @@ async fn handle_socket(state: AppState, mut socket: WebSocket) {
     let client_id = connection.client_id.clone();
     let mut receiver = {
         let mut simulation = simulation.lock().await;
+        if simulation.clients.contains_key(&client_id) {
+            return;
+        }
         simulation.connect(connection);
         let snapshot = ServerMessage::SimulationSnapshotWebSocketMessage {
             simulation_data: simulation.snapshot(),
@@ -469,6 +472,7 @@ async fn handle_socket(state: AppState, mut socket: WebSocket) {
             .await
             .is_err()
         {
+            simulation.disconnect(&client_id);
             return;
         }
         simulation.events.subscribe()
@@ -481,8 +485,11 @@ async fn handle_socket(state: AppState, mut socket: WebSocket) {
         tokio::select! {
             incoming = socket.next() => match incoming {
                 Some(Ok(Message::Text(text))) => if let Ok(message) = serde_json::from_str::<ClientMessage>(&text) {
-                    let mut simulation = simulation.lock().await;
-                    if let Err(error) = simulation.handle_message(&client_id, message) { simulation.alert(error); }
+                    let result = simulation.lock().await.handle_message(&client_id, message);
+                    if let Err(message) = result {
+                        let alert = ServerMessage::AlertWebSocketMessage { message, mode: "Alert".into() };
+                        if socket.send(Message::Text(serde_json::to_string(&alert).unwrap().into())).await.is_err() { break; }
+                    }
                 },
                 Some(Ok(Message::Ping(value))) => { if socket.send(Message::Pong(value)).await.is_err() { break; } },
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
